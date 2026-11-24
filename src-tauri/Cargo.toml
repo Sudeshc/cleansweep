@@ -1,0 +1,54 @@
+[package]
+name = "cleansweep"
+version = "1.0.0"
+description = "Windows 11 System Cleaner & Optimizer — Full CCleaner Clone"
+authors = ["CleanSweep"]
+edition = "2021"
+
+[lib]
+name = "cleansweep_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+walkdir = "2"
+sha2 = "0.10"
+hex = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
+sysinfo = "0.33"
+winreg = "0.55"
+rusqlite = { version = "0.32", features = ["bundled"] }
+dirs = "6"
+rand = "0.8"
+uuid = { version = "1", features = ["v4"] }
+trash = "5"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_System_DataExchange",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemInformation",
+    "Win32_System_Registry",
+] }
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true
