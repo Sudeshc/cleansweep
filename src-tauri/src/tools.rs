@@ -581,22 +581,31 @@ pub fn update_software_package(package_id: &str, silent: bool, dry_run: bool) ->
                 };
             }
 
-            // Decode common winget HRESULT exit codes into clear human messages
-            let reason = match code {
-                -1978335189 => "No applicable update found (already up to date or managed separately).".into(),
-                -1978335146 => "Administrator privileges required — click 'Run as Admin' in the top bar and retry.".into(),
-                -1978335166 | -1978335164 => "Application is currently running — close it first and retry.".into(),
-                -1978335215 => "No matching silent installer — uncheck 'Silent Install' and retry interactively.".into(),
-                -1978335212 => "Package ID not found in winget source.".into(),
-                _ => {
-                    if joined_lower.contains("administrator") || joined_lower.contains("elevation") {
-                        "Administrator privileges required — click 'Run as Admin' in the top bar.".into()
-                    } else if joined_lower.contains("running") || joined_lower.contains("in use") {
-                        "Application is currently open — close it and retry.".into()
-                    } else if let Some(last) = log.last() {
-                        format!("Update failed (code 0x{:X}): {}", code as u32, last)
-                    } else {
-                        format!("winget exited with code 0x{:X}", code as u32)
+            // Decode common winget HRESULT / Win32 exit codes into clear human messages
+            let is_installer_busy = matches!(code, 1618 | -2147023278 | -1978334974)
+                || joined_lower.contains("another installation is already in progress")
+                || joined_lower.contains("another program is being installed")
+                || joined_lower.contains("installer is already running");
+
+            let reason = if is_installer_busy {
+                "Another Windows Installer is currently running (queued for retry).".into()
+            } else {
+                match code {
+                    -1978335189 => "No applicable update found (already up to date or managed separately).".into(),
+                    -1978335146 => "Administrator privileges required — click 'Run as Admin' in the top bar and retry.".into(),
+                    -1978335166 | -1978335164 => "Application is currently running — close it first and retry.".into(),
+                    -1978335215 => "No matching silent installer — uncheck 'Silent Install' and retry interactively.".into(),
+                    -1978335212 => "Package ID not found in winget source.".into(),
+                    _ => {
+                        if joined_lower.contains("administrator") || joined_lower.contains("elevation") {
+                            "Administrator privileges required — click 'Run as Admin' in the top bar.".into()
+                        } else if joined_lower.contains("running") || joined_lower.contains("in use") {
+                            "Application is currently open — close it and retry.".into()
+                        } else if let Some(last) = log.last() {
+                            format!("Update failed (code 0x{:X}): {}", code as u32, last)
+                        } else {
+                            format!("winget exited with code 0x{:X}", code as u32)
+                        }
                     }
                 }
             };

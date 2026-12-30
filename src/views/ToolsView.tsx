@@ -319,12 +319,19 @@ const SoftwareUpdaterTool: React.FC<{
   const [items, setItems] = useState<SoftwareUpdateItem[]>([]);
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
   const [rowStatus, setRowStatus] = useState<
-    Record<string, { state: "updating" | "ok" | "error"; text: string }>
+    Record<string, { state: "queued" | "updating" | "retry" | "ok" | "error"; text: string }>
   >({});
   const [logs, setLogs] = useState<string[]>([]);
   const [silentMode, setSilentMode] = useState(true);
+  const [concurrency, setConcurrency] = useState<number>(3);
   const [loading, setLoading] = useState(false);
   const [batchRunning, setBatchRunning] = useState(false);
+  const [progress, setProgress] = useState<{
+    done: number;
+    total: number;
+    active: number;
+    retries: number;
+  } | null>(null);
 
   const scan = async () => {
     setLoading(true);
@@ -344,14 +351,41 @@ const SoftwareUpdaterTool: React.FC<{
     scan();
   }, []);
 
-  const updateOne = async (pkg: SoftwareUpdateItem, refreshAfter: boolean) => {
+  const updateOne = async (
+    pkg: SoftwareUpdateItem,
+    refreshAfter: boolean,
+    isRetry = false
+  ): Promise<"ok" | "retry" | "error"> => {
     setRowStatus((prev) => ({
       ...prev,
-      [pkg.id]: { state: "updating", text: "Updating..." },
+      [pkg.id]: {
+        state: isRetry ? "retry" : "updating",
+        text: isRetry ? "Retrying..." : "Updating...",
+      },
     }));
-    setLogs((prev) => [...prev, `→ Upgrading ${pkg.name} (${pkg.id})...`]);
+    setLogs((prev) => [
+      ...prev,
+      `${isRetry ? "↻ Retrying" : "→ Upgrading"} ${pkg.name} (${pkg.id})...`,
+    ]);
     try {
       const res = await api.updateSoftware(pkg.id, silentMode);
+      if (
+        !res.success &&
+        !isRetry &&
+        (res.message.includes("queued for retry") ||
+          res.message.toLowerCase().includes("another installation is already in progress"))
+      ) {
+        setRowStatus((prev) => ({
+          ...prev,
+          [pkg.id]: { state: "retry", text: "Queued (Installer busy)" },
+        }));
+        setLogs((prev) => [
+          ...prev,
+          `  ⏳ ${pkg.id} deferred — another Windows Installer is running, will retry sequentially.`,
+        ]);
+        return "retry";
+      }
+
       setRowStatus((prev) => ({
         ...prev,
         [pkg.id]: {
@@ -368,7 +402,7 @@ const SoftwareUpdaterTool: React.FC<{
         notify(res.message, res.success ? "success" : "error");
         await scan();
       }
-      return res.success;
+      return res.success ? "ok" : "error";
     } catch (e: any) {
       const msg = String(e);
       setRowStatus((prev) => ({
@@ -377,22 +411,86 @@ const SoftwareUpdaterTool: React.FC<{
       }));
       setLogs((prev) => [...prev, `  ✗ ${pkg.id}: ${msg}`]);
       if (refreshAfter) notify(msg, "error");
-      return false;
+      return "error";
     }
   };
 
   const runBatch = async (targets: SoftwareUpdateItem[]) => {
     if (targets.length === 0) return;
     setBatchRunning(true);
-    setLogs([`Starting batch update of ${targets.length} app(s) (${silentMode ? "Silent" : "Interactive"} mode)...`]);
+    const workers = Math.max(1, Math.min(concurrency, targets.length));
+    setProgress({ done: 0, total: targets.length, active: 0, retries: 0 });
+    setRowStatus((prev) => {
+      const next = { ...prev };
+      for (const pkg of targets) {
+        next[pkg.id] = { state: "queued", text: "Queued" };
+      }
+      return next;
+    });
+    setLogs([
+      `Starting parallel update of ${targets.length} app(s) (${workers} concurrent • ${
+        silentMode ? "Silent" : "Interactive"
+      } mode)...`,
+    ]);
+
     let succeeded = 0;
     let failed = 0;
-    for (const pkg of targets) {
-      const ok = await updateOne(pkg, false);
-      if (ok) succeeded++;
-      else failed++;
+    let done = 0;
+    let active = 0;
+    let nextIdx = 0;
+    const retryQueue: SoftwareUpdateItem[] = [];
+
+    const syncProgress = () =>
+      setProgress({ done, total: targets.length, active, retries: retryQueue.length });
+
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+    const runWorker = async (workerId: number) => {
+      // Stagger initial starts slightly so winget doesn't clash on simultaneous metadata checks
+      if (workerId > 0) await sleep(workerId * 300);
+      while (true) {
+        const idx = nextIdx++;
+        if (idx >= targets.length) break;
+        const pkg = targets[idx];
+        active++;
+        syncProgress();
+        const outcome = await updateOne(pkg, false, false);
+        active--;
+        if (outcome === "ok") {
+          succeeded++;
+          done++;
+        } else if (outcome === "retry") {
+          retryQueue.push(pkg);
+        } else {
+          failed++;
+          done++;
+        }
+        syncProgress();
+      }
+    };
+
+    await Promise.all(Array.from({ length: workers }, (_, i) => runWorker(i)));
+
+    // Sequential retry pass for any packages deferred by Windows Installer's global mutex
+    if (retryQueue.length > 0) {
+      setLogs((prev) => [
+        ...prev,
+        `Running sequential retry pass for ${retryQueue.length} installer-locked package(s)...`,
+      ]);
+      for (const pkg of retryQueue) {
+        active = 1;
+        syncProgress();
+        const outcome = await updateOne(pkg, false, true);
+        active = 0;
+        if (outcome === "ok") succeeded++;
+        else failed++;
+        done++;
+        syncProgress();
+      }
     }
+
     setBatchRunning(false);
+    setProgress(null);
     notify(
       `Updates finished: ${succeeded} succeeded${failed > 0 ? `, ${failed} failed (see log below)` : ""}.`,
       failed === 0 ? "success" : "info"
@@ -408,12 +506,29 @@ const SoftwareUpdaterTool: React.FC<{
         <div>
           <h3 className="font-semibold text-sm">Software Updater (Windows Package Manager)</h3>
           <p className="text-xs text-neutral-500">
-            Detects outdated applications (including explicit-target packages) and updates them one-by-one via winget.
+            Updates multiple apps concurrently via winget, with automatic sequential retry if Windows Installer (MSI) is busy.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <label
-            className="inline-flex items-center gap-1.5 text-xs text-neutral-600 dark:text-neutral-300 cursor-pointer mr-1"
+            className="inline-flex items-center gap-1.5 text-xs text-neutral-600 dark:text-neutral-300"
+            title="Number of apps to download and update simultaneously (MSI locks auto-retry sequentially)"
+          >
+            Parallel:
+            <select
+              value={concurrency}
+              onChange={(e) => setConcurrency(Number(e.target.value))}
+              disabled={batchRunning}
+              className="win-input py-1 px-2 text-xs"
+            >
+              <option value={1}>1 (Sequential)</option>
+              <option value={2}>2 at a time</option>
+              <option value={3}>3 at a time</option>
+              <option value={4}>4 at a time</option>
+            </select>
+          </label>
+          <label
+            className="inline-flex items-center gap-1.5 text-xs text-neutral-600 dark:text-neutral-300 cursor-pointer mx-1"
             title="Uncheck if an installer requires interactive prompts or refuses silent mode"
           >
             <input
@@ -436,11 +551,29 @@ const SoftwareUpdaterTool: React.FC<{
           >
             <Download className="h-3.5 w-3.5" />
             {batchRunning
-              ? "Updating..."
+              ? `Updating (${progress?.done ?? 0}/${progress?.total ?? 0})...`
               : `Update Selected (${checkedItems.length})`}
           </button>
         </div>
       </div>
+
+      {progress && (
+        <div className="win-card p-3 space-y-1.5">
+          <div className="flex items-center justify-between text-xs font-medium">
+            <span>
+              {progress.active} active • {progress.done} of {progress.total} completed
+              {progress.retries > 0 ? ` • ${progress.retries} queued for retry` : ""}
+            </span>
+            <span>{Math.round((progress.done / Math.max(progress.total, 1)) * 100)}%</span>
+          </div>
+          <div className="h-1.5 rounded-full bg-neutral-200 dark:bg-neutral-700 overflow-hidden">
+            <div
+              className="h-full bg-accent-500 transition-all duration-300"
+              style={{ width: `${(progress.done / Math.max(progress.total, 1)) * 100}%` }}
+            />
+          </div>
+        </div>
+      )}
 
       <div className="win-card flex-1 overflow-auto">
         {items.length === 0 ? (
@@ -501,6 +634,10 @@ const SoftwareUpdaterTool: React.FC<{
                               ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
                               : st.state === "error"
                               ? "bg-red-500/15 text-red-600 dark:text-red-400"
+                              : st.state === "retry"
+                              ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                              : st.state === "queued"
+                              ? "bg-neutral-500/15 text-neutral-600 dark:text-neutral-300"
                               : "bg-accent-500/15 text-accent-600 dark:text-accent-400"
                           }`}
                         >
@@ -514,13 +651,15 @@ const SoftwareUpdaterTool: React.FC<{
                       <button
                         onClick={async () => {
                           setBatchRunning(true);
-                          await updateOne(u, true);
+                          await updateOne(u, true, false);
                           setBatchRunning(false);
                         }}
                         disabled={batchRunning}
                         className="win-btn-primary text-xs py-1 px-2.5"
                       >
-                        {st?.state === "updating" ? "Updating..." : "Update"}
+                        {st?.state === "updating" || st?.state === "retry"
+                          ? "Updating..."
+                          : "Update"}
                       </button>
                     </td>
                   </tr>

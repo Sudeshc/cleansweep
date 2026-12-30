@@ -148,12 +148,39 @@ pub fn fix_health_check(
 
     if update_apps {
         let updates = list_software_updates().unwrap_or_default();
-        for pkg in updates {
-            let res = update_software_package(&pkg.id, true, settings.dry_run);
-            if res.success {
+        let retry_queue = std::sync::Mutex::new(Vec::<String>::new());
+        let results = std::sync::Mutex::new(Vec::<(bool, String)>::new());
+
+        // Run updates in batches of up to 3 concurrently; retry MSI-busy packages sequentially
+        for chunk in updates.chunks(3) {
+            std::thread::scope(|s| {
+                for pkg in chunk {
+                    let id = pkg.id.clone();
+                    let retry_ref = &retry_queue;
+                    let res_ref = &results;
+                    s.spawn(move || {
+                        let res = update_software_package(&id, true, settings.dry_run);
+                        if !res.success && res.message.contains("queued for retry") {
+                            retry_ref.lock().unwrap().push(id);
+                        } else {
+                            res_ref.lock().unwrap().push((res.success, res.message));
+                        }
+                    });
+                }
+            });
+        }
+
+        let retries = retry_queue.into_inner().unwrap();
+        for id in retries {
+            let res = update_software_package(&id, true, settings.dry_run);
+            results.lock().unwrap().push((res.success, res.message));
+        }
+
+        for (ok, msg) in results.into_inner().unwrap() {
+            if ok {
                 apps_updated += 1;
             }
-            log.push(res.message);
+            log.push(msg);
         }
     }
 

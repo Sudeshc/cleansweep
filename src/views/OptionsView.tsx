@@ -678,7 +678,7 @@ const AboutTab: React.FC<{
     <div>
       <h2 className="text-base font-semibold">CleanSweep for Windows 11</h2>
       <p className="text-xs text-neutral-500">
-        Version 1.1.0 • Native Rust + Tauri v2 + React Fluent Desktop Application
+        Version 1.2.0 • Native Rust + Tauri v2 + React Fluent Desktop Application
       </p>
     </div>
 
