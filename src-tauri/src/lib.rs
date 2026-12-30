@@ -166,10 +166,36 @@ async fn cmd_scan_drivers() -> Result<Vec<DriverItem>, String> {
 }
 
 #[tauri::command]
-async fn cmd_check_wu_drivers() -> Result<Vec<String>, String> {
+async fn cmd_check_wu_drivers() -> Result<Vec<WuDriverUpdate>, String> {
     tokio::task::spawn_blocking(drivers::check_windows_update_drivers)
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn cmd_install_wu_drivers(update_ids: Vec<String>) -> Result<ActionResult, String> {
+    let s = settings::load_settings();
+    tokio::task::spawn_blocking(move || drivers::install_wu_drivers(update_ids, s.dry_run))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_rescan_hardware() -> Result<ActionResult, String> {
+    let s = settings::load_settings();
+    tokio::task::spawn_blocking(move || drivers::rescan_hardware_devices(s.dry_run))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cmd_open_device_manager() -> Result<(), String> {
+    drivers::open_device_manager()
+}
+
+#[tauri::command]
+fn cmd_search_driver_web(device_name: String, manufacturer: String) -> Result<(), String> {
+    drivers::open_driver_search(&device_name, &manufacturer)
 }
 
 #[tauri::command]
@@ -508,8 +534,12 @@ pub fn run() {
             cmd_wake_app,
             cmd_scan_drivers,
             cmd_check_wu_drivers,
+            cmd_install_wu_drivers,
+            cmd_rescan_hardware,
             cmd_backup_driver,
             cmd_open_wu_drivers,
+            cmd_open_device_manager,
+            cmd_search_driver_web,
             cmd_scan_registry,
             cmd_fix_registry,
             cmd_list_registry_backups,

@@ -230,10 +230,26 @@ pub struct DriverItem {
     pub driver_date: String,
     pub inf_name: String,
     pub is_signed: bool,
-    pub status: String, // "up_to_date" | "outdated" | "problem" | "update_available"
+    pub is_inbox: bool,
+    pub status: String, // "update_available" | "problem" | "outdated" | "up_to_date"
     pub problem_code: u32,
     pub age_days: i64,
     pub update_title: Option<String>,
+    pub update_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WuDriverUpdate {
+    pub update_id: String,
+    pub title: String,
+    pub driver_model: String,
+    pub driver_class: String,
+    pub driver_manufacturer: String,
+    pub driver_ver_date: String,
+    pub is_downloaded: bool,
+    pub is_mandatory: bool,
+    pub reboot_required: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

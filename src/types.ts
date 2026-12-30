@@ -159,10 +159,24 @@ export interface DriverItem {
   driverDate: string;
   infName: string;
   isSigned: boolean;
+  isInbox: boolean;
   status: "up_to_date" | "outdated" | "problem" | "update_available" | string;
   problemCode: number;
   ageDays: number;
   updateTitle?: string | null;
+  updateId?: string | null;
+}
+
+export interface WuDriverUpdate {
+  updateId: string;
+  title: string;
+  driverModel: string;
+  driverClass: string;
+  driverManufacturer: string;
+  driverVerDate: string;
+  isDownloaded: boolean;
+  isMandatory: boolean;
+  rebootRequired: boolean;
 }
 
 export interface InstalledApp {

@@ -9,6 +9,7 @@ import type {
   DiskAnalysisResult,
   DriveWipeProgress,
   DriverItem,
+  WuDriverUpdate,
   DuplicateSearchOptions,
   DuplicateSearchResult,
   HealthCheckFixResult,
@@ -52,9 +53,15 @@ export const api = {
   wakeApp: (app: OptimizerApp) => invoke<ActionResult>("cmd_wake_app", { app }),
 
   scanDrivers: () => invoke<DriverItem[]>("cmd_scan_drivers"),
-  checkWuDrivers: () => invoke<string[]>("cmd_check_wu_drivers"),
+  checkWuDrivers: () => invoke<WuDriverUpdate[]>("cmd_check_wu_drivers"),
+  installWuDrivers: (updateIds: string[]) =>
+    invoke<ActionResult>("cmd_install_wu_drivers", { updateIds }),
+  rescanHardware: () => invoke<ActionResult>("cmd_rescan_hardware"),
   backupDriver: (infName: string) => invoke<ActionResult>("cmd_backup_driver", { infName }),
   openWuDrivers: () => invoke<void>("cmd_open_wu_drivers"),
+  openDeviceManager: () => invoke<void>("cmd_open_device_manager"),
+  searchDriverWeb: (deviceName: string, manufacturer: string) =>
+    invoke<void>("cmd_search_driver_web", { deviceName, manufacturer }),
 
   scanRegistry: (categories: string[]) => invoke<RegistryIssue[]>("cmd_scan_registry", { categories }),
   fixRegistry: (issues: RegistryIssue[]) => invoke<RegistryFixResult>("cmd_fix_registry", { issues }),
