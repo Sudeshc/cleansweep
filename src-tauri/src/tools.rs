@@ -528,7 +528,7 @@ pub struct SoftwareUpdateManager {
 impl SoftwareUpdateManager {
     pub fn cancel(&self, package_id: &str) {
         let pids_to_kill: Vec<u32> = {
-            let mut active = self.active_pids.lock().unwrap();
+            let active = self.active_pids.lock().unwrap();
             let mut cancelled = self.cancelled.lock().unwrap();
             if package_id == "--all" {
                 for id in active.keys() {
@@ -708,6 +708,200 @@ pub fn update_software_package(package_id: &str, silent: bool, dry_run: bool) ->
     )
 }
 
+fn find_msys2_pacman() -> Option<PathBuf> {
+    for candidate in [
+        "C:\\msys64\\usr\\bin\\pacman.exe",
+        "D:\\msys64\\usr\\bin\\pacman.exe",
+        "C:\\tools\\msys64\\usr\\bin\\pacman.exe",
+    ] {
+        let p = PathBuf::from(candidate);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn upgrade_msys2_via_pacman<F>(
+    package_id: &str,
+    pacman: &Path,
+    timeout_secs: u64,
+    manager: &SoftwareUpdateManager,
+    emit_cb: Arc<F>,
+) -> ActionResult
+where
+    F: Fn(SoftwareUpdateProgress) + Send + Sync + 'static,
+{
+    let pkg_id = package_id.to_string();
+    let log_buf = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mut overall_ok = true;
+    let mut was_cancelled = false;
+    let mut timed_out = false;
+
+    // Standard MSYS2 rolling upgrade runs up to 2 passes (pass 1 may update msys2-runtime)
+    for pass in 1..=2 {
+        if manager.is_cancelled(package_id) {
+            was_cancelled = true;
+            break;
+        }
+        emit_cb(SoftwareUpdateProgress {
+            package_id: pkg_id.clone(),
+            stage: "installing".into(),
+            line: format!("Updating MSYS2 via pacman (pass {}/2)...", pass),
+            percent: Some(if pass == 1 { 25 } else { 70 }),
+        });
+
+        let mut cmd = Command::new(pacman);
+        cmd.args(["-Syu", "--noconfirm"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                overall_ok = false;
+                log_buf.lock().unwrap().push(format!("Failed to launch pacman: {}", e));
+                break;
+            }
+        };
+
+        manager.register_pid(package_id, child.id());
+        let emit_line_cb = {
+            let emit_cb = Arc::clone(&emit_cb);
+            let pid = pkg_id.clone();
+            Arc::new(move |line: String| {
+                emit_cb(SoftwareUpdateProgress {
+                    package_id: pid.clone(),
+                    stage: "installing".into(),
+                    line,
+                    percent: Some(if pass == 1 { 40 } else { 85 }),
+                });
+            })
+        };
+
+        let t_out = child
+            .stdout
+            .take()
+            .map(|s| spawn_stream_reader(s, Arc::clone(&log_buf), Arc::clone(&emit_line_cb)));
+        let t_err = child
+            .stderr
+            .take()
+            .map(|s| spawn_stream_reader(s, Arc::clone(&log_buf), Arc::clone(&emit_line_cb)));
+
+        let start = Instant::now();
+        let timeout = Duration::from_secs(timeout_secs);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break Some(s),
+                Ok(None) => {
+                    if manager.is_cancelled(package_id) {
+                        was_cancelled = true;
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    if start.elapsed() >= timeout {
+                        timed_out = true;
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                Err(_) => break None,
+            }
+        };
+
+        manager.unregister_pid(package_id);
+        if let Some(h) = t_out {
+            let _ = h.join();
+        }
+        if let Some(h) = t_err {
+            let _ = h.join();
+        }
+
+        if was_cancelled || timed_out {
+            overall_ok = false;
+            break;
+        }
+        let ok = status.map(|s| s.success()).unwrap_or(false);
+        if !ok {
+            // Pass 1 can exit early after updating msys2-runtime; continue to pass 2
+            if pass == 2 {
+                overall_ok = false;
+            }
+        }
+        let joined = log_buf.lock().unwrap().join(" ").to_lowercase();
+        if pass == 1 && joined.contains("there is nothing to do") {
+            break;
+        }
+    }
+
+    manager.clear_cancelled(package_id);
+    let log = log_buf.lock().unwrap().clone();
+
+    if was_cancelled {
+        emit_cb(SoftwareUpdateProgress {
+            package_id: pkg_id,
+            stage: "cancelled".into(),
+            line: "Cancelled".into(),
+            percent: None,
+        });
+        return ActionResult {
+            success: false,
+            dry_run: false,
+            message: format!("{}: Cancelled by user.", package_id),
+            details: log,
+        };
+    }
+
+    if timed_out {
+        emit_cb(SoftwareUpdateProgress {
+            package_id: pkg_id,
+            stage: "error".into(),
+            line: "Timed out".into(),
+            percent: None,
+        });
+        return ActionResult {
+            success: false,
+            dry_run: false,
+            message: format!("{}: MSYS2 pacman upgrade timed out.", package_id),
+            details: log,
+        };
+    }
+
+    if overall_ok {
+        emit_cb(SoftwareUpdateProgress {
+            package_id: pkg_id,
+            stage: "done".into(),
+            line: "Updated via pacman".into(),
+            percent: Some(100),
+        });
+        ActionResult {
+            success: true,
+            dry_run: false,
+            message: "Updated MSYS2 via pacman -Syu (note: winget may still show the original base-installer version date).".into(),
+            details: log,
+        }
+    } else {
+        emit_cb(SoftwareUpdateProgress {
+            package_id: pkg_id,
+            stage: "error".into(),
+            line: "pacman upgrade failed".into(),
+            percent: None,
+        });
+        ActionResult {
+            success: false,
+            dry_run: false,
+            message: format!("{}: MSYS2 pacman upgrade returned an error (close any open MSYS2 terminals and retry).", package_id),
+            details: log,
+        }
+    }
+}
+
 pub fn update_software_package_with_progress<F>(
     package_id: &str,
     silent: bool,
@@ -731,6 +925,14 @@ where
     manager.clear_cancelled(package_id);
     let pkg_id_owned = package_id.to_string();
     let emit_cb = Arc::new(on_progress);
+
+    // MSYS2 intentionally blocks `winget upgrade` (0x8A150114) — use official `pacman -Syu`
+    if package_id.eq_ignore_ascii_case("MSYS2.MSYS2") {
+        if let Some(pacman) = find_msys2_pacman() {
+            return upgrade_msys2_via_pacman(package_id, &pacman, timeout_secs, manager, emit_cb);
+        }
+    }
+
     emit_cb(SoftwareUpdateProgress {
         package_id: pkg_id_owned.clone(),
         stage: "starting".into(),
@@ -936,6 +1138,7 @@ where
         "Another Windows Installer is currently running (queued for retry).".into()
     } else {
         match code {
+            -1978334956 => "Publisher blocks winget upgrade (0x8A150114) — use the app's own built-in updater.".into(),
             -1978335189 => "No applicable update found (already up to date or managed separately).".into(),
             -1978335146 => "Administrator privileges required — click 'Run as Admin' in the top bar and retry.".into(),
             -1978335166 | -1978335164 => "Application is currently running — close it first and retry.".into(),

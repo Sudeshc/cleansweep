@@ -1,6 +1,6 @@
 [package]
 name = "cleansweep"
-version = "1.4.0"
+version = "1.4.1"
 description = "CleanSweep — Windows 11 System Cleaner & Optimizer"
 authors = ["Sudeshc"]
 edition = "2021"
