@@ -333,6 +333,13 @@ export interface ActionResult {
   details: string[];
 }
 
+export interface SoftwareUpdateProgress {
+  packageId: string;
+  stage: "starting" | "downloading" | "verifying" | "installing" | "done" | "error" | "cancelled" | string;
+  line: string;
+  percent?: number | null;
+}
+
 export function formatBytes(bytes: number, decimals = 1): string {
   if (!bytes || bytes <= 0) return "0 B";
   const k = 1024;

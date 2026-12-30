@@ -437,3 +437,12 @@ pub struct ActionResult {
     pub message: String,
     pub details: Vec<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoftwareUpdateProgress {
+    pub package_id: String,
+    pub stage: String, // "starting" | "downloading" | "verifying" | "installing" | "done" | "error" | "cancelled"
+    pub line: String,
+    pub percent: Option<u32>,
+}

@@ -16,8 +16,9 @@ use std::sync::atomic::Ordering;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Manager, State,
+    Emitter, Manager, State,
 };
+use tools::SoftwareUpdateManager;
 
 #[tauri::command]
 async fn cmd_get_system_info() -> Result<SystemInfo, String> {
@@ -292,15 +293,32 @@ async fn cmd_list_software_updates() -> Result<Vec<SoftwareUpdateItem>, String> 
 
 #[tauri::command]
 async fn cmd_update_software(
+    app: tauri::AppHandle,
+    manager: State<'_, SoftwareUpdateManager>,
     package_id: String,
     silent: Option<bool>,
 ) -> Result<ActionResult, String> {
     let s = settings::load_settings();
+    let mgr = manager.inner().clone();
     tokio::task::spawn_blocking(move || {
-        tools::update_software_package(&package_id, silent.unwrap_or(true), s.dry_run)
+        tools::update_software_package_with_progress(
+            &package_id,
+            silent.unwrap_or(true),
+            s.dry_run,
+            600,
+            &mgr,
+            move |prog| {
+                let _ = app.emit("software-update-progress", prog);
+            },
+        )
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cmd_cancel_software_update(manager: State<'_, SoftwareUpdateManager>, package_id: String) {
+    manager.cancel(&package_id);
 }
 
 #[tauri::command]
@@ -430,6 +448,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(DriveWipeState::default())
+        .manage(SoftwareUpdateManager::default())
         .setup(|app| {
             // Setup System Tray with Quick Clean & Show Window
             let show_i = MenuItem::with_id(app, "show", "Open CleanSweep", true, None::<&str>)?;
@@ -551,6 +570,7 @@ pub fn run() {
             cmd_delete_app_entry,
             cmd_list_software_updates,
             cmd_update_software,
+            cmd_cancel_software_update,
             cmd_list_startup,
             cmd_toggle_startup,
             cmd_delete_startup,

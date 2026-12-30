@@ -78,6 +78,8 @@ export const api = {
   listSoftwareUpdates: () => invoke<SoftwareUpdateItem[]>("cmd_list_software_updates"),
   updateSoftware: (packageId: string, silent = true) =>
     invoke<ActionResult>("cmd_update_software", { packageId, silent }),
+  cancelSoftwareUpdate: (packageId: string) =>
+    invoke<void>("cmd_cancel_software_update", { packageId }),
 
   listStartup: (tab: string) => invoke<StartupEntry[]>("cmd_list_startup", { tab }),
   toggleStartup: (entry: StartupEntry, enable: boolean) =>

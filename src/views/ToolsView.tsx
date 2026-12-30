@@ -21,6 +21,7 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { listen } from "@tauri-apps/api/event";
 import { api } from "../api";
 import {
   AppSettings,
@@ -33,6 +34,7 @@ import {
   InstalledApp,
   RestorePointItem,
   SoftwareUpdateItem,
+  SoftwareUpdateProgress,
   StartupEntry,
   SystemInfo,
 } from "../types";
@@ -313,19 +315,33 @@ const UninstallTool: React.FC<{
 };
 
 // ==================== 2. SOFTWARE UPDATER ====================
+type UpdateRowState = {
+  state: "queued" | "updating" | "retry" | "ok" | "error" | "cancelled";
+  text: string;
+  stage?: string;
+  percent?: number | null;
+  startedAt?: number;
+};
+
+function formatElapsed(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}:${s.toString().padStart(2, "0")}`;
+}
+
 const SoftwareUpdaterTool: React.FC<{
   notify: (m: string, t?: "info" | "success" | "error") => void;
 }> = ({ notify }) => {
   const [items, setItems] = useState<SoftwareUpdateItem[]>([]);
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
-  const [rowStatus, setRowStatus] = useState<
-    Record<string, { state: "queued" | "updating" | "retry" | "ok" | "error"; text: string }>
-  >({});
+  const [rowStatus, setRowStatus] = useState<Record<string, UpdateRowState>>({});
   const [logs, setLogs] = useState<string[]>([]);
   const [silentMode, setSilentMode] = useState(true);
   const [concurrency, setConcurrency] = useState<number>(3);
   const [loading, setLoading] = useState(false);
   const [batchRunning, setBatchRunning] = useState(false);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const stopRequestedRef = React.useRef(false);
   const [progress, setProgress] = useState<{
     done: number;
     total: number;
@@ -351,16 +367,62 @@ const SoftwareUpdaterTool: React.FC<{
     scan();
   }, []);
 
+  // Tick elapsed timer every second while updates are running
+  useEffect(() => {
+    if (!batchRunning) return;
+    const t = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [batchRunning]);
+
+  // Listen to live winget stdout/download progress events from Rust backend
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    listen<SoftwareUpdateProgress>("software-update-progress", (event) => {
+      const p = event.payload;
+      setRowStatus((prev) => {
+        const cur = prev[p.packageId];
+        if (!cur || (cur.state !== "updating" && cur.state !== "retry")) return prev;
+        let label = cur.text;
+        if (p.stage === "downloading") {
+          label = p.percent != null ? `Downloading ${p.percent}%` : "Downloading...";
+        } else if (p.stage === "verifying") {
+          label = "Verifying hash...";
+        } else if (p.stage === "installing") {
+          label = "Installing...";
+        } else if (p.line && p.stage === "starting") {
+          label = p.line.length > 34 ? p.line.slice(0, 34) + "…" : p.line;
+        }
+        return {
+          ...prev,
+          [p.packageId]: {
+            ...cur,
+            stage: p.stage,
+            percent: p.percent ?? cur.percent ?? null,
+            text: label,
+          },
+        };
+      });
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
+
   const updateOne = async (
     pkg: SoftwareUpdateItem,
     refreshAfter: boolean,
     isRetry = false
-  ): Promise<"ok" | "retry" | "error"> => {
+  ): Promise<"ok" | "retry" | "error" | "cancelled"> => {
     setRowStatus((prev) => ({
       ...prev,
       [pkg.id]: {
         state: isRetry ? "retry" : "updating",
-        text: isRetry ? "Retrying..." : "Updating...",
+        text: isRetry ? "Retrying..." : "Starting...",
+        stage: "starting",
+        percent: null,
+        startedAt: Date.now(),
       },
     }));
     setLogs((prev) => [
@@ -369,6 +431,18 @@ const SoftwareUpdaterTool: React.FC<{
     ]);
     try {
       const res = await api.updateSoftware(pkg.id, silentMode);
+      if (
+        !res.success &&
+        res.message.toLowerCase().includes("cancelled by user")
+      ) {
+        setRowStatus((prev) => ({
+          ...prev,
+          [pkg.id]: { state: "cancelled", text: "Cancelled" },
+        }));
+        setLogs((prev) => [...prev, `  ⊘ ${res.message}`]);
+        return "cancelled";
+      }
+
       if (
         !res.success &&
         !isRetry &&
@@ -391,12 +465,13 @@ const SoftwareUpdaterTool: React.FC<{
         [pkg.id]: {
           state: res.success ? "ok" : "error",
           text: res.success ? "Updated" : res.message,
+          percent: res.success ? 100 : null,
         },
       }));
       setLogs((prev) => [
         ...prev,
         `  ${res.success ? "✓" : "✗"} ${res.message}`,
-        ...res.details.slice(-4).map((d) => `    ${d}`),
+        ...res.details.slice(-3).map((d) => `    ${d}`),
       ]);
       if (refreshAfter) {
         notify(res.message, res.success ? "success" : "error");
@@ -430,15 +505,17 @@ const SoftwareUpdaterTool: React.FC<{
     setLogs([
       `Starting parallel update of ${targets.length} app(s) (${workers} concurrent • ${
         silentMode ? "Silent" : "Interactive"
-      } mode)...`,
+      } mode • 10 min timeout per app)...`,
     ]);
 
     let succeeded = 0;
     let failed = 0;
+    let cancelled = 0;
     let done = 0;
     let active = 0;
     let nextIdx = 0;
     const retryQueue: SoftwareUpdateItem[] = [];
+    stopRequestedRef.current = false;
 
     const syncProgress = () =>
       setProgress({ done, total: targets.length, active, retries: retryQueue.length });
@@ -446,9 +523,8 @@ const SoftwareUpdaterTool: React.FC<{
     const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
     const runWorker = async (workerId: number) => {
-      // Stagger initial starts slightly so winget doesn't clash on simultaneous metadata checks
       if (workerId > 0) await sleep(workerId * 300);
-      while (true) {
+      while (!stopRequestedRef.current) {
         const idx = nextIdx++;
         if (idx >= targets.length) break;
         const pkg = targets[idx];
@@ -461,6 +537,9 @@ const SoftwareUpdaterTool: React.FC<{
           done++;
         } else if (outcome === "retry") {
           retryQueue.push(pkg);
+        } else if (outcome === "cancelled") {
+          cancelled++;
+          done++;
         } else {
           failed++;
           done++;
@@ -471,18 +550,19 @@ const SoftwareUpdaterTool: React.FC<{
 
     await Promise.all(Array.from({ length: workers }, (_, i) => runWorker(i)));
 
-    // Sequential retry pass for any packages deferred by Windows Installer's global mutex
-    if (retryQueue.length > 0) {
+    if (retryQueue.length > 0 && !stopRequestedRef.current) {
       setLogs((prev) => [
         ...prev,
         `Running sequential retry pass for ${retryQueue.length} installer-locked package(s)...`,
       ]);
       for (const pkg of retryQueue) {
+        if (stopRequestedRef.current) break;
         active = 1;
         syncProgress();
         const outcome = await updateOne(pkg, false, true);
         active = 0;
         if (outcome === "ok") succeeded++;
+        else if (outcome === "cancelled") cancelled++;
         else failed++;
         done++;
         syncProgress();
@@ -492,8 +572,10 @@ const SoftwareUpdaterTool: React.FC<{
     setBatchRunning(false);
     setProgress(null);
     notify(
-      `Updates finished: ${succeeded} succeeded${failed > 0 ? `, ${failed} failed (see log below)` : ""}.`,
-      failed === 0 ? "success" : "info"
+      `Updates finished: ${succeeded} succeeded${failed > 0 ? `, ${failed} failed` : ""}${
+        cancelled > 0 ? `, ${cancelled} cancelled` : ""
+      }.`,
+      failed === 0 && cancelled === 0 ? "success" : "info"
     );
     await scan();
   };
@@ -506,7 +588,7 @@ const SoftwareUpdaterTool: React.FC<{
         <div>
           <h3 className="font-semibold text-sm">Software Updater (Windows Package Manager)</h3>
           <p className="text-xs text-neutral-500">
-            Updates multiple apps concurrently via winget, with automatic sequential retry if Windows Installer (MSI) is busy.
+            Live download progress, parallel workers, automatic MSI lock retry, and Cancel controls. Uncheck Silent Install if an app waits on a hidden prompt.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -544,16 +626,27 @@ const SoftwareUpdaterTool: React.FC<{
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             Check for Updates
           </button>
-          <button
-            onClick={() => runBatch(checkedItems)}
-            disabled={checkedItems.length === 0 || batchRunning}
-            className="win-btn-primary text-xs"
-          >
-            <Download className="h-3.5 w-3.5" />
-            {batchRunning
-              ? `Updating (${progress?.done ?? 0}/${progress?.total ?? 0})...`
-              : `Update Selected (${checkedItems.length})`}
-          </button>
+          {batchRunning ? (
+            <button
+              onClick={() => {
+                stopRequestedRef.current = true;
+                api.cancelSoftwareUpdate("--all");
+              }}
+              className="win-btn-danger text-xs"
+            >
+              <StopCircle className="h-3.5 w-3.5" />
+              Stop All
+            </button>
+          ) : (
+            <button
+              onClick={() => runBatch(checkedItems)}
+              disabled={checkedItems.length === 0}
+              className="win-btn-primary text-xs"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Update Selected ({checkedItems.length})
+            </button>
+          )}
         </div>
       </div>
 
@@ -582,10 +675,10 @@ const SoftwareUpdaterTool: React.FC<{
             {loading ? "Querying winget catalog..." : "All tracked applications are up to date!"}
           </div>
         ) : (
-          <table className="w-full text-left text-xs">
-            <thead className="sticky top-0 bg-neutral-50 dark:bg-[#252525] border-b border-black/5 dark:border-white/5 text-neutral-500">
+          <table className="w-full table-fixed text-left text-xs">
+            <thead className="sticky top-0 bg-neutral-50 dark:bg-[#252525] border-b border-black/5 dark:border-white/5 text-neutral-500 z-10">
               <tr>
-                <th className="px-3 py-2.5 w-8">
+                <th className="px-3 py-2.5 w-9">
                   <input
                     type="checkbox"
                     checked={checkedItems.length === items.length && items.length > 0}
@@ -596,17 +689,24 @@ const SoftwareUpdaterTool: React.FC<{
                     className="accent-accent-500"
                   />
                 </th>
-                <th className="px-3 py-2.5 font-semibold">Application</th>
-                <th className="px-3 py-2.5 font-semibold">Package ID</th>
-                <th className="px-3 py-2.5 font-semibold">Installed</th>
-                <th className="px-3 py-2.5 font-semibold">Available</th>
-                <th className="px-3 py-2.5 font-semibold">Status</th>
-                <th className="px-4 py-2.5 font-semibold text-right">Action</th>
+                <th className="px-2 py-2.5 font-semibold w-[22%]">Application</th>
+                <th className="px-2 py-2.5 font-semibold w-[21%]">Package ID</th>
+                <th className="px-2 py-2.5 font-semibold w-[11%]">Installed</th>
+                <th className="px-2 py-2.5 font-semibold w-[11%]">Available</th>
+                <th className="px-2 py-2.5 font-semibold w-[22%]">Status</th>
+                <th className="px-3 py-2.5 font-semibold w-[100px] text-right">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-black/5 dark:divide-white/5">
               {items.map((u) => {
                 const st = rowStatus[u.id];
+                const isActive =
+                  st?.state === "updating" ||
+                  (st?.state === "retry" && st.startedAt != null);
+                const elapsed =
+                  isActive && st?.startedAt
+                    ? formatElapsed(Math.max(0, Math.floor((nowMs - st.startedAt) / 1000)))
+                    : null;
                 return (
                   <tr key={u.id} className="hover:bg-black/[0.02] dark:hover:bg-white/[0.02]">
                     <td className="px-3 py-2.5">
@@ -619,48 +719,75 @@ const SoftwareUpdaterTool: React.FC<{
                         className="accent-accent-500"
                       />
                     </td>
-                    <td className="px-3 py-2.5 font-medium">{u.name}</td>
-                    <td className="px-3 py-2.5 font-mono text-neutral-500">{u.id}</td>
-                    <td className="px-3 py-2.5 font-mono text-neutral-500">{u.installedVersion}</td>
-                    <td className="px-3 py-2.5 font-mono text-emerald-600 dark:text-emerald-400 font-semibold">
+                    <td className="px-2 py-2.5 font-medium truncate" title={u.name}>
+                      {u.name}
+                    </td>
+                    <td className="px-2 py-2.5 font-mono text-neutral-500 truncate" title={u.id}>
+                      {u.id}
+                    </td>
+                    <td className="px-2 py-2.5 font-mono text-neutral-500 truncate">
+                      {u.installedVersion}
+                    </td>
+                    <td className="px-2 py-2.5 font-mono text-emerald-600 dark:text-emerald-400 font-semibold truncate">
                       {u.availableVersion}
                     </td>
-                    <td className="px-3 py-2.5 max-w-[220px]">
+                    <td className="px-2 py-2.5">
                       {st ? (
-                        <span
-                          title={st.text}
-                          className={`inline-block truncate max-w-[210px] rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                            st.state === "ok"
-                              ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                              : st.state === "error"
-                              ? "bg-red-500/15 text-red-600 dark:text-red-400"
-                              : st.state === "retry"
-                              ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
-                              : st.state === "queued"
-                              ? "bg-neutral-500/15 text-neutral-600 dark:text-neutral-300"
-                              : "bg-accent-500/15 text-accent-600 dark:text-accent-400"
-                          }`}
-                        >
-                          {st.text}
-                        </span>
+                        <div className="space-y-1">
+                          <span
+                            title={st.text}
+                            className={`inline-block truncate max-w-full rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                              st.state === "ok"
+                                ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                : st.state === "error"
+                                ? "bg-red-500/15 text-red-600 dark:text-red-400"
+                                : st.state === "cancelled"
+                                ? "bg-neutral-500/20 text-neutral-600 dark:text-neutral-300"
+                                : st.state === "retry"
+                                ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                : st.state === "queued"
+                                ? "bg-neutral-500/15 text-neutral-600 dark:text-neutral-300"
+                                : "bg-accent-500/15 text-accent-600 dark:text-accent-400"
+                            }`}
+                          >
+                            {st.text}
+                            {elapsed ? ` • ${elapsed}` : ""}
+                          </span>
+                          {isActive && st.percent != null && (
+                            <div className="h-1 w-full rounded-full bg-neutral-200 dark:bg-neutral-700 overflow-hidden">
+                              <div
+                                className="h-full bg-accent-500 transition-all duration-200"
+                                style={{ width: `${st.percent}%` }}
+                              />
+                            </div>
+                          )}
+                        </div>
                       ) : (
                         <span className="text-neutral-400">Ready</span>
                       )}
                     </td>
-                    <td className="px-4 py-2.5 text-right">
-                      <button
-                        onClick={async () => {
-                          setBatchRunning(true);
-                          await updateOne(u, true, false);
-                          setBatchRunning(false);
-                        }}
-                        disabled={batchRunning}
-                        className="win-btn-primary text-xs py-1 px-2.5"
-                      >
-                        {st?.state === "updating" || st?.state === "retry"
-                          ? "Updating..."
-                          : "Update"}
-                      </button>
+                    <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                      {isActive ? (
+                        <button
+                          onClick={() => api.cancelSoftwareUpdate(u.id)}
+                          className="win-btn-danger text-xs py-1 px-2.5"
+                          title="Cancel this update"
+                        >
+                          Cancel
+                        </button>
+                      ) : (
+                        <button
+                          onClick={async () => {
+                            setBatchRunning(true);
+                            await updateOne(u, true, false);
+                            setBatchRunning(false);
+                          }}
+                          disabled={batchRunning}
+                          className="win-btn-primary text-xs py-1 px-2.5"
+                        >
+                          Update
+                        </button>
+                      )}
                     </td>
                   </tr>
                 );

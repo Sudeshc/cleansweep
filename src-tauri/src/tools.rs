@@ -1,11 +1,16 @@
 use crate::models::{
-    ActionResult, BrowserPluginItem, InstalledApp, SoftwareUpdateItem, StartupEntry,
+    ActionResult, BrowserPluginItem, InstalledApp, SoftwareUpdateItem, SoftwareUpdateProgress,
+    StartupEntry,
 };
 use crate::system_info::{configure_windows_service, run_powershell, shell_open};
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use winreg::enums::*;
 use winreg::RegKey;
 
@@ -390,6 +395,7 @@ fn char_index_of(haystack: &str, needle: &str) -> Option<usize> {
         .map(|byte_idx| haystack[..byte_idx].chars().count())
 }
 
+#[allow(dead_code)]
 fn clean_winget_log(stdout: &str, stderr: &str) -> Vec<String> {
     let mut lines = Vec::new();
     for raw in stdout.lines().chain(stderr.lines()) {
@@ -513,7 +519,206 @@ pub fn list_software_updates() -> Result<Vec<SoftwareUpdateItem>, String> {
     Ok(items)
 }
 
+#[derive(Default, Clone)]
+pub struct SoftwareUpdateManager {
+    pub active_pids: Arc<Mutex<HashMap<String, u32>>>,
+    pub cancelled: Arc<Mutex<HashSet<String>>>,
+}
+
+impl SoftwareUpdateManager {
+    pub fn cancel(&self, package_id: &str) {
+        let pids_to_kill: Vec<u32> = {
+            let mut active = self.active_pids.lock().unwrap();
+            let mut cancelled = self.cancelled.lock().unwrap();
+            if package_id == "--all" {
+                for id in active.keys() {
+                    cancelled.insert(id.clone());
+                }
+                active.values().copied().collect()
+            } else {
+                cancelled.insert(package_id.to_string());
+                active.get(package_id).copied().into_iter().collect()
+            }
+        };
+
+        if !pids_to_kill.is_empty() {
+            let mut sys = sysinfo::System::new();
+            sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+            for pid_val in pids_to_kill {
+                let pid = sysinfo::Pid::from_u32(pid_val);
+                if let Some(p) = sys.process(pid) {
+                    let _ = p.kill();
+                }
+            }
+        }
+    }
+
+    fn clear_cancelled(&self, package_id: &str) {
+        let mut c = self.cancelled.lock().unwrap();
+        c.remove(package_id);
+    }
+
+    fn is_cancelled(&self, package_id: &str) -> bool {
+        let c = self.cancelled.lock().unwrap();
+        c.contains(package_id)
+    }
+
+    fn register_pid(&self, package_id: &str, pid: u32) {
+        let mut a = self.active_pids.lock().unwrap();
+        a.insert(package_id.to_string(), pid);
+    }
+
+    fn unregister_pid(&self, package_id: &str) {
+        let mut a = self.active_pids.lock().unwrap();
+        a.remove(package_id);
+    }
+}
+
+fn parse_percent_from_winget(line: &str) -> Option<u32> {
+    // Format 1: explicit "45%"
+    if let Some(pct_pos) = line.find('%') {
+        let before = line[..pct_pos].trim_end();
+        let digits: String = before
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        if let Ok(n) = digits.parse::<u32>() {
+            if n <= 100 {
+                return Some(n);
+            }
+        }
+    }
+    // Format 2: winget download bar e.g. "512 MB / 1.48 GB" or "42.1 MB / 120 MB"
+    if let Some(slash) = line.find('/') {
+        let parse_size_mb = |s: &str| -> Option<f64> {
+            let tokens: Vec<&str> = s.trim().split_whitespace().collect();
+            if tokens.len() >= 2 {
+                let unit = tokens[tokens.len() - 1].to_uppercase();
+                let num = tokens[tokens.len() - 2].replace(',', "").parse::<f64>().ok()?;
+                return match unit.as_str() {
+                    "KB" => Some(num / 1024.0),
+                    "MB" => Some(num),
+                    "GB" => Some(num * 1024.0),
+                    "B" => Some(num / (1024.0 * 1024.0)),
+                    _ => None,
+                };
+            }
+            None
+        };
+        if let (Some(done_mb), Some(total_mb)) = (
+            parse_size_mb(&line[..slash]),
+            parse_size_mb(&line[slash + 1..]),
+        ) {
+            if total_mb > 0.0 {
+                return Some(((done_mb / total_mb) * 100.0).round().clamp(0.0, 100.0) as u32);
+            }
+        }
+    }
+    None
+}
+
+fn classify_winget_stage(line: &str) -> (&'static str, Option<u32>) {
+    let lower = line.to_lowercase();
+    let pct = parse_percent_from_winget(line);
+    if lower.contains("verifying") || lower.contains("installer hash") {
+        ("verifying", None)
+    } else if lower.contains("starting package install") || lower.contains("installing") {
+        ("installing", None)
+    } else if lower.contains("downloading") || (line.contains('/') && pct.is_some()) {
+        ("downloading", pct)
+    } else if lower.contains("successfully installed") {
+        ("done", Some(100))
+    } else {
+        ("starting", pct)
+    }
+}
+
+fn spawn_stream_reader<R: Read + Send + 'static, F: Fn(String) + Send + Sync + 'static>(
+    mut reader: R,
+    log_buf: Arc<Mutex<Vec<String>>>,
+    on_line: Arc<F>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 1024];
+        let mut pending = Vec::<u8>::new();
+        let mut last_emit = Instant::now() - Duration::from_secs(1);
+
+        let flush_line = |raw_bytes: &[u8], last_emit: &mut Instant| {
+            let text = String::from_utf8_lossy(raw_bytes);
+            let cleaned = clean_winget_line(&text).trim().to_string();
+            if cleaned.is_empty() {
+                return;
+            }
+            if cleaned.chars().all(|c| {
+                matches!(
+                    c,
+                    '-' | '\\' | '|' | '/' | ' ' | '█' | '▒' | '▓' | '░' | '─' | '■'
+                )
+            }) {
+                return;
+            }
+            let is_progress_bar = cleaned.contains('/') && parse_percent_from_winget(&cleaned).is_some();
+            if !is_progress_bar {
+                let mut log = log_buf.lock().unwrap();
+                if log.len() < 120 {
+                    log.push(cleaned.clone());
+                }
+                on_line(cleaned);
+                *last_emit = Instant::now();
+            } else if last_emit.elapsed() >= Duration::from_millis(180) {
+                on_line(cleaned);
+                *last_emit = Instant::now();
+            }
+        };
+
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            for &b in &buf[..n] {
+                if b == b'\r' || b == b'\n' {
+                    if !pending.is_empty() {
+                        flush_line(&pending, &mut last_emit);
+                        pending.clear();
+                    }
+                } else {
+                    pending.push(b);
+                }
+            }
+        }
+        if !pending.is_empty() {
+            flush_line(&pending, &mut last_emit);
+        }
+    })
+}
+
 pub fn update_software_package(package_id: &str, silent: bool, dry_run: bool) -> ActionResult {
+    let mgr = SoftwareUpdateManager::default();
+    update_software_package_with_progress(
+        package_id,
+        silent,
+        dry_run,
+        600,
+        &mgr,
+        |_| {},
+    )
+}
+
+pub fn update_software_package_with_progress<F>(
+    package_id: &str,
+    silent: bool,
+    dry_run: bool,
+    timeout_secs: u64,
+    manager: &SoftwareUpdateManager,
+    on_progress: F,
+) -> ActionResult
+where
+    F: Fn(SoftwareUpdateProgress) + Send + Sync + 'static,
+{
     if dry_run {
         return ActionResult {
             success: true,
@@ -522,6 +727,16 @@ pub fn update_software_package(package_id: &str, silent: bool, dry_run: bool) ->
             details: vec![],
         };
     }
+
+    manager.clear_cancelled(package_id);
+    let pkg_id_owned = package_id.to_string();
+    let emit_cb = Arc::new(on_progress);
+    emit_cb(SoftwareUpdateProgress {
+        package_id: pkg_id_owned.clone(),
+        stage: "starting".into(),
+        line: "Starting winget upgrade...".into(),
+        percent: None,
+    });
 
     let winget = resolve_winget_exe();
     let mut cmd = Command::new(&winget);
@@ -552,77 +767,206 @@ pub fn update_software_package(package_id: &str, silent: bool, dry_run: bool) ->
         args.push("--interactive".into());
     }
 
-    cmd.args(&args);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
     #[cfg(windows)]
     if silent {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    match cmd.output() {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-            let log = clean_winget_log(&stdout, &stderr);
-            let code = out.status.code().unwrap_or(-1);
-            let joined_lower = log.join(" ").to_lowercase();
-
-            // 0 = OK, 3010 / -1978334967 (0x8A150109) = Installed, restart required
-            if out.status.success() || code == 3010 || code == -1978334967 {
-                let reboot_note = if code == 3010 || code == -1978334967 {
-                    " (restart required to finish)"
-                } else {
-                    ""
-                };
-                return ActionResult {
-                    success: true,
-                    dry_run: false,
-                    message: format!("Updated '{}' successfully{}.", package_id, reboot_note),
-                    details: log,
-                };
-            }
-
-            // Decode common winget HRESULT / Win32 exit codes into clear human messages
-            let is_installer_busy = matches!(code, 1618 | -2147023278 | -1978334974)
-                || joined_lower.contains("another installation is already in progress")
-                || joined_lower.contains("another program is being installed")
-                || joined_lower.contains("installer is already running");
-
-            let reason = if is_installer_busy {
-                "Another Windows Installer is currently running (queued for retry).".into()
-            } else {
-                match code {
-                    -1978335189 => "No applicable update found (already up to date or managed separately).".into(),
-                    -1978335146 => "Administrator privileges required — click 'Run as Admin' in the top bar and retry.".into(),
-                    -1978335166 | -1978335164 => "Application is currently running — close it first and retry.".into(),
-                    -1978335215 => "No matching silent installer — uncheck 'Silent Install' and retry interactively.".into(),
-                    -1978335212 => "Package ID not found in winget source.".into(),
-                    _ => {
-                        if joined_lower.contains("administrator") || joined_lower.contains("elevation") {
-                            "Administrator privileges required — click 'Run as Admin' in the top bar.".into()
-                        } else if joined_lower.contains("running") || joined_lower.contains("in use") {
-                            "Application is currently open — close it and retry.".into()
-                        } else if let Some(last) = log.last() {
-                            format!("Update failed (code 0x{:X}): {}", code as u32, last)
-                        } else {
-                            format!("winget exited with code 0x{:X}", code as u32)
-                        }
-                    }
-                }
-            };
-
-            ActionResult {
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            emit_cb(SoftwareUpdateProgress {
+                package_id: pkg_id_owned,
+                stage: "error".into(),
+                line: format!("Failed to launch winget: {}", e),
+                percent: None,
+            });
+            return ActionResult {
                 success: false,
                 dry_run: false,
-                message: format!("{}: {}", package_id, reason),
-                details: log,
-            }
+                message: format!("Failed to launch winget: {}", e),
+                details: vec![],
+            };
         }
-        Err(e) => ActionResult {
+    };
+
+    manager.register_pid(package_id, child.id());
+
+    let log_buf = Arc::new(Mutex::new(Vec::<String>::new()));
+    let emit_line_cb = {
+        let emit_cb = Arc::clone(&emit_cb);
+        let pid = pkg_id_owned.clone();
+        Arc::new(move |line: String| {
+            let (stage, percent) = classify_winget_stage(&line);
+            emit_cb(SoftwareUpdateProgress {
+                package_id: pid.clone(),
+                stage: stage.into(),
+                line,
+                percent,
+            });
+        })
+    };
+
+    let t_out = child
+        .stdout
+        .take()
+        .map(|s| spawn_stream_reader(s, Arc::clone(&log_buf), Arc::clone(&emit_line_cb)));
+    let t_err = child
+        .stderr
+        .take()
+        .map(|s| spawn_stream_reader(s, Arc::clone(&log_buf), Arc::clone(&emit_line_cb)));
+
+    let start = Instant::now();
+    let timeout = Duration::from_secs(timeout_secs);
+    let mut timed_out = false;
+    let mut was_cancelled = false;
+
+    let exit_status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if manager.is_cancelled(package_id) {
+                    was_cancelled = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                if start.elapsed() >= timeout {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Err(_) => break None,
+        }
+    };
+
+    manager.unregister_pid(package_id);
+    manager.clear_cancelled(package_id);
+
+    if let Some(h) = t_out {
+        let _ = h.join();
+    }
+    if let Some(h) = t_err {
+        let _ = h.join();
+    }
+
+    let log = log_buf.lock().unwrap().clone();
+    let joined_lower = log.join(" ").to_lowercase();
+
+    if was_cancelled {
+        let msg = format!("{}: Cancelled by user.", package_id);
+        emit_cb(SoftwareUpdateProgress {
+            package_id: pkg_id_owned,
+            stage: "cancelled".into(),
+            line: "Cancelled".into(),
+            percent: None,
+        });
+        return ActionResult {
             success: false,
             dry_run: false,
-            message: format!("Failed to launch winget: {}", e),
-            details: vec![],
-        },
+            message: msg,
+            details: log,
+        };
+    }
+
+    if timed_out {
+        let msg = format!(
+            "{}: Timed out after {} min (try unchecking Silent Install or updating manually).",
+            package_id,
+            timeout_secs / 60
+        );
+        emit_cb(SoftwareUpdateProgress {
+            package_id: pkg_id_owned,
+            stage: "error".into(),
+            line: "Timed out".into(),
+            percent: None,
+        });
+        return ActionResult {
+            success: false,
+            dry_run: false,
+            message: msg,
+            details: log,
+        };
+    }
+
+    let code = exit_status.and_then(|s| s.code()).unwrap_or(-1);
+    let ok_exit = exit_status.map(|s| s.success()).unwrap_or(false);
+
+    // 0 = OK, 3010 / -1978334967 (0x8A150109) = Installed, restart required
+    if ok_exit || code == 3010 || code == -1978334967 {
+        let reboot_note = if code == 3010 || code == -1978334967 {
+            " (restart required to finish)"
+        } else {
+            ""
+        };
+        emit_cb(SoftwareUpdateProgress {
+            package_id: pkg_id_owned,
+            stage: "done".into(),
+            line: format!("Updated{}", reboot_note),
+            percent: Some(100),
+        });
+        return ActionResult {
+            success: true,
+            dry_run: false,
+            message: format!("Updated '{}' successfully{}.", package_id, reboot_note),
+            details: log,
+        };
+    }
+
+    // Check user-scope-from-Admin FIRST (before generic "administrator" check!)
+    let is_user_scope_from_admin = joined_lower.contains("not permitted from an administrator context")
+        || joined_lower.contains("packages installed within the user scope");
+
+    let is_installer_busy = matches!(code, 1618 | -2147023278 | -1978334974)
+        || joined_lower.contains("another installation is already in progress")
+        || joined_lower.contains("another program is being installed")
+        || joined_lower.contains("installer is already running");
+
+    let reason = if is_user_scope_from_admin {
+        "Installed in User scope — winget blocks upgrading it from an Admin window. Relaunch CleanSweep normally (non-Admin) to update.".into()
+    } else if is_installer_busy {
+        "Another Windows Installer is currently running (queued for retry).".into()
+    } else {
+        match code {
+            -1978335189 => "No applicable update found (already up to date or managed separately).".into(),
+            -1978335146 => "Administrator privileges required — click 'Run as Admin' in the top bar and retry.".into(),
+            -1978335166 | -1978335164 => "Application is currently running — close it first and retry.".into(),
+            -1978335215 => "No matching silent installer — uncheck 'Silent Install' and retry interactively.".into(),
+            -1978335212 => "Package ID not found in winget source.".into(),
+            _ => {
+                if joined_lower.contains("administrator") || joined_lower.contains("elevation") {
+                    "Administrator privileges required — click 'Run as Admin' in the top bar.".into()
+                } else if joined_lower.contains("running") || joined_lower.contains("in use") {
+                    "Application is currently open — close it and retry.".into()
+                } else if let Some(last) = log.last() {
+                    format!("Update failed (code 0x{:X}): {}", code as u32, last)
+                } else {
+                    format!("winget exited with code 0x{:X}", code as u32)
+                }
+            }
+        }
+    };
+
+    emit_cb(SoftwareUpdateProgress {
+        package_id: pkg_id_owned,
+        stage: "error".into(),
+        line: reason.clone(),
+        percent: None,
+    });
+
+    ActionResult {
+        success: false,
+        dry_run: false,
+        message: format!("{}: {}", package_id, reason),
+        details: log,
     }
 }
 
