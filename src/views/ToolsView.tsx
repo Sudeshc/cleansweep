@@ -317,14 +317,21 @@ const SoftwareUpdaterTool: React.FC<{
   notify: (m: string, t?: "info" | "success" | "error") => void;
 }> = ({ notify }) => {
   const [items, setItems] = useState<SoftwareUpdateItem[]>([]);
+  const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
+  const [rowStatus, setRowStatus] = useState<
+    Record<string, { state: "updating" | "ok" | "error"; text: string }>
+  >({});
+  const [logs, setLogs] = useState<string[]>([]);
+  const [silentMode, setSilentMode] = useState(true);
   const [loading, setLoading] = useState(false);
-  const [updatingId, setUpdatingId] = useState<string | null>(null);
+  const [batchRunning, setBatchRunning] = useState(false);
 
   const scan = async () => {
     setLoading(true);
     try {
       const list = await api.listSoftwareUpdates();
       setItems(list);
+      setSelectedIds(Object.fromEntries(list.map((u) => [u.id, true])));
       notify(`Found ${list.length} software update(s) via winget.`, "success");
     } catch (e: any) {
       notify(`Software Updater error: ${e}`, "error");
@@ -337,40 +344,100 @@ const SoftwareUpdaterTool: React.FC<{
     scan();
   }, []);
 
-  const doUpdate = async (id: string) => {
-    setUpdatingId(id);
+  const updateOne = async (pkg: SoftwareUpdateItem, refreshAfter: boolean) => {
+    setRowStatus((prev) => ({
+      ...prev,
+      [pkg.id]: { state: "updating", text: "Updating..." },
+    }));
+    setLogs((prev) => [...prev, `→ Upgrading ${pkg.name} (${pkg.id})...`]);
     try {
-      const res = await api.updateSoftware(id);
-      notify(res.message, res.success ? "success" : "error");
-      await scan();
+      const res = await api.updateSoftware(pkg.id, silentMode);
+      setRowStatus((prev) => ({
+        ...prev,
+        [pkg.id]: {
+          state: res.success ? "ok" : "error",
+          text: res.success ? "Updated" : res.message,
+        },
+      }));
+      setLogs((prev) => [
+        ...prev,
+        `  ${res.success ? "✓" : "✗"} ${res.message}`,
+        ...res.details.slice(-4).map((d) => `    ${d}`),
+      ]);
+      if (refreshAfter) {
+        notify(res.message, res.success ? "success" : "error");
+        await scan();
+      }
+      return res.success;
     } catch (e: any) {
-      notify(String(e), "error");
-    } finally {
-      setUpdatingId(null);
+      const msg = String(e);
+      setRowStatus((prev) => ({
+        ...prev,
+        [pkg.id]: { state: "error", text: msg },
+      }));
+      setLogs((prev) => [...prev, `  ✗ ${pkg.id}: ${msg}`]);
+      if (refreshAfter) notify(msg, "error");
+      return false;
     }
   };
 
+  const runBatch = async (targets: SoftwareUpdateItem[]) => {
+    if (targets.length === 0) return;
+    setBatchRunning(true);
+    setLogs([`Starting batch update of ${targets.length} app(s) (${silentMode ? "Silent" : "Interactive"} mode)...`]);
+    let succeeded = 0;
+    let failed = 0;
+    for (const pkg of targets) {
+      const ok = await updateOne(pkg, false);
+      if (ok) succeeded++;
+      else failed++;
+    }
+    setBatchRunning(false);
+    notify(
+      `Updates finished: ${succeeded} succeeded${failed > 0 ? `, ${failed} failed (see log below)` : ""}.`,
+      failed === 0 ? "success" : "info"
+    );
+    await scan();
+  };
+
+  const checkedItems = items.filter((i) => selectedIds[i.id]);
+
   return (
     <div className="flex h-full flex-col gap-3 overflow-hidden">
-      <div className="win-card p-4 flex items-center justify-between gap-3">
+      <div className="win-card p-4 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h3 className="font-semibold text-sm">Software Updater (Windows Package Manager)</h3>
           <p className="text-xs text-neutral-500">
-            Detects outdated applications installed on Windows 11 and upgrades them silently via winget.
+            Detects outdated applications (including explicit-target packages) and updates them one-by-one via winget.
           </p>
         </div>
-        <div className="flex items-center gap-2">
-          <button onClick={scan} disabled={loading || updatingId !== null} className="win-btn-secondary text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <label
+            className="inline-flex items-center gap-1.5 text-xs text-neutral-600 dark:text-neutral-300 cursor-pointer mr-1"
+            title="Uncheck if an installer requires interactive prompts or refuses silent mode"
+          >
+            <input
+              type="checkbox"
+              checked={silentMode}
+              onChange={(e) => setSilentMode(e.target.checked)}
+              disabled={batchRunning}
+              className="accent-accent-500"
+            />
+            Silent Install
+          </label>
+          <button onClick={scan} disabled={loading || batchRunning} className="win-btn-secondary text-xs">
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             Check for Updates
           </button>
           <button
-            onClick={() => doUpdate("--all")}
-            disabled={items.length === 0 || updatingId !== null}
+            onClick={() => runBatch(checkedItems)}
+            disabled={checkedItems.length === 0 || batchRunning}
             className="win-btn-primary text-xs"
           >
             <Download className="h-3.5 w-3.5" />
-            {updatingId === "--all" ? "Updating All..." : `Update All (${items.length})`}
+            {batchRunning
+              ? "Updating..."
+              : `Update Selected (${checkedItems.length})`}
           </button>
         </div>
       </div>
@@ -385,37 +452,94 @@ const SoftwareUpdaterTool: React.FC<{
           <table className="w-full text-left text-xs">
             <thead className="sticky top-0 bg-neutral-50 dark:bg-[#252525] border-b border-black/5 dark:border-white/5 text-neutral-500">
               <tr>
-                <th className="px-4 py-2.5 font-semibold">Application</th>
+                <th className="px-3 py-2.5 w-8">
+                  <input
+                    type="checkbox"
+                    checked={checkedItems.length === items.length && items.length > 0}
+                    onChange={() => {
+                      const all = checkedItems.length === items.length;
+                      setSelectedIds(Object.fromEntries(items.map((i) => [i.id, !all])));
+                    }}
+                    className="accent-accent-500"
+                  />
+                </th>
+                <th className="px-3 py-2.5 font-semibold">Application</th>
                 <th className="px-3 py-2.5 font-semibold">Package ID</th>
                 <th className="px-3 py-2.5 font-semibold">Installed</th>
                 <th className="px-3 py-2.5 font-semibold">Available</th>
+                <th className="px-3 py-2.5 font-semibold">Status</th>
                 <th className="px-4 py-2.5 font-semibold text-right">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-black/5 dark:divide-white/5">
-              {items.map((u) => (
-                <tr key={u.id} className="hover:bg-black/[0.02] dark:hover:bg-white/[0.02]">
-                  <td className="px-4 py-2.5 font-medium">{u.name}</td>
-                  <td className="px-3 py-2.5 font-mono text-neutral-500">{u.id}</td>
-                  <td className="px-3 py-2.5 font-mono text-neutral-500">{u.installedVersion}</td>
-                  <td className="px-3 py-2.5 font-mono text-emerald-600 dark:text-emerald-400 font-semibold">
-                    {u.availableVersion}
-                  </td>
-                  <td className="px-4 py-2.5 text-right">
-                    <button
-                      onClick={() => doUpdate(u.id)}
-                      disabled={updatingId !== null}
-                      className="win-btn-primary text-xs py-1 px-2.5"
-                    >
-                      {updatingId === u.id ? "Updating..." : "Update"}
-                    </button>
-                  </td>
-                </tr>
-              ))}
+              {items.map((u) => {
+                const st = rowStatus[u.id];
+                return (
+                  <tr key={u.id} className="hover:bg-black/[0.02] dark:hover:bg-white/[0.02]">
+                    <td className="px-3 py-2.5">
+                      <input
+                        type="checkbox"
+                        checked={!!selectedIds[u.id]}
+                        onChange={() =>
+                          setSelectedIds((p) => ({ ...p, [u.id]: !p[u.id] }))
+                        }
+                        className="accent-accent-500"
+                      />
+                    </td>
+                    <td className="px-3 py-2.5 font-medium">{u.name}</td>
+                    <td className="px-3 py-2.5 font-mono text-neutral-500">{u.id}</td>
+                    <td className="px-3 py-2.5 font-mono text-neutral-500">{u.installedVersion}</td>
+                    <td className="px-3 py-2.5 font-mono text-emerald-600 dark:text-emerald-400 font-semibold">
+                      {u.availableVersion}
+                    </td>
+                    <td className="px-3 py-2.5 max-w-[220px]">
+                      {st ? (
+                        <span
+                          title={st.text}
+                          className={`inline-block truncate max-w-[210px] rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                            st.state === "ok"
+                              ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                              : st.state === "error"
+                              ? "bg-red-500/15 text-red-600 dark:text-red-400"
+                              : "bg-accent-500/15 text-accent-600 dark:text-accent-400"
+                          }`}
+                        >
+                          {st.text}
+                        </span>
+                      ) : (
+                        <span className="text-neutral-400">Ready</span>
+                      )}
+                    </td>
+                    <td className="px-4 py-2.5 text-right">
+                      <button
+                        onClick={async () => {
+                          setBatchRunning(true);
+                          await updateOne(u, true);
+                          setBatchRunning(false);
+                        }}
+                        disabled={batchRunning}
+                        className="win-btn-primary text-xs py-1 px-2.5"
+                      >
+                        {st?.state === "updating" ? "Updating..." : "Update"}
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         )}
       </div>
+
+      {logs.length > 0 && (
+        <div className="win-card p-3 max-h-36 overflow-y-auto font-mono text-[11px] bg-neutral-950/5 dark:bg-black/30 space-y-0.5">
+          {logs.map((line, idx) => (
+            <div key={idx} className="whitespace-pre-wrap break-all text-neutral-700 dark:text-neutral-300">
+              {line}
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 };

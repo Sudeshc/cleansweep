@@ -1,6 +1,6 @@
 use crate::cleaner::run_custom_clean;
 use crate::models::{AppSettings, HealthCheckFixResult, HealthCheckScan};
-use crate::tools::{list_software_updates, list_startup_entries};
+use crate::tools::{list_software_updates, list_startup_entries, update_software_package};
 
 pub fn scan_health_check(settings: &AppSettings) -> HealthCheckScan {
     let privacy_rules = vec![
@@ -93,11 +93,13 @@ pub fn scan_health_check(settings: &AppSettings) -> HealthCheckScan {
 pub fn fix_health_check(
     clean_privacy: bool,
     clean_space: bool,
+    update_apps: bool,
     settings: &AppSettings,
 ) -> HealthCheckFixResult {
     let mut log = Vec::new();
     let mut trackers_removed = 0u64;
     let mut space_freed = 0u64;
+    let mut apps_updated = 0u64;
 
     if clean_privacy {
         let privacy_rules = vec![
@@ -144,13 +146,24 @@ pub fn fix_health_check(
         ));
     }
 
+    if update_apps {
+        let updates = list_software_updates().unwrap_or_default();
+        for pkg in updates {
+            let res = update_software_package(&pkg.id, true, settings.dry_run);
+            if res.success {
+                apps_updated += 1;
+            }
+            log.push(res.message);
+        }
+    }
+
     HealthCheckFixResult {
         dry_run: settings.dry_run,
         new_score: 94,
         trackers_removed,
         space_freed_bytes: space_freed,
         apps_slept: 0,
-        apps_updated: 0,
+        apps_updated,
         log,
     }
 }

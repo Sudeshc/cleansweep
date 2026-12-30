@@ -1,7 +1,7 @@
 {
   "name": "cleansweep",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Windows 11 System Cleaner & Optimizer — Full CCleaner Clone",
   "type": "module",
   "scripts": {

@@ -37,8 +37,8 @@ export const api = {
   saveSchedule: (config: ScheduleConfig) => invoke<ActionResult>("cmd_save_schedule", { config }),
 
   scanHealthCheck: () => invoke<HealthCheckScan>("cmd_scan_health_check"),
-  fixHealthCheck: (cleanPrivacy: boolean, cleanSpace: boolean) =>
-    invoke<HealthCheckFixResult>("cmd_fix_health_check", { cleanPrivacy, cleanSpace }),
+  fixHealthCheck: (cleanPrivacy: boolean, cleanSpace: boolean, updateApps = false) =>
+    invoke<HealthCheckFixResult>("cmd_fix_health_check", { cleanPrivacy, cleanSpace, updateApps }),
 
   getCleanRules: () => invoke<CleanRuleDefinition[]>("cmd_get_clean_rules"),
   analyzeClean: (ruleIds: string[]) => invoke<CleanSummary>("cmd_analyze_clean", { ruleIds }),
@@ -69,7 +69,8 @@ export const api = {
   deleteAppEntry: (app: InstalledApp) => invoke<ActionResult>("cmd_delete_app_entry", { app }),
 
   listSoftwareUpdates: () => invoke<SoftwareUpdateItem[]>("cmd_list_software_updates"),
-  updateSoftware: (packageId: string) => invoke<ActionResult>("cmd_update_software", { packageId }),
+  updateSoftware: (packageId: string, silent = true) =>
+    invoke<ActionResult>("cmd_update_software", { packageId, silent }),
 
   listStartup: (tab: string) => invoke<StartupEntry[]>("cmd_list_startup", { tab }),
   toggleStartup: (entry: StartupEntry, enable: boolean) =>

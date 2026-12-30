@@ -150,7 +150,7 @@ export default function App() {
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <span className="font-semibold text-sm tracking-tight">CleanSweep</span>
-              <span className="text-[11px] text-neutral-400">v1.0</span>
+              <span className="text-[11px] text-neutral-400">v1.1</span>
             </div>
             <div className="text-[11px] text-neutral-500 dark:text-neutral-400 truncate max-w-[540px]">
               {systemInfo

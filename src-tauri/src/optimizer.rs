@@ -1,17 +1,11 @@
 use crate::models::{ActionResult, OptimizerApp};
 use crate::settings::app_data_dir;
+use crate::system_info::configure_windows_service;
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 use sysinfo::System;
 use winreg::enums::*;
 use winreg::RegKey;
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 fn sleeping_store_path() -> PathBuf {
     app_data_dir().join("sleeping_apps.json")
@@ -216,36 +210,16 @@ pub fn sleep_optimizer_app(app: OptimizerApp, dry_run: bool) -> ActionResult {
         }
         "service" => {
             let svc = &app.original_value;
-            let mut stop_cmd = Command::new("sc");
-            stop_cmd.args(["stop", svc]);
-            #[cfg(windows)]
-            stop_cmd.creation_flags(CREATE_NO_WINDOW);
-            let _ = stop_cmd.output();
-
-            let mut cfg_cmd = Command::new("sc");
-            cfg_cmd.args(["config", svc, "start=", "demand"]);
-            #[cfg(windows)]
-            cfg_cmd.creation_flags(CREATE_NO_WINDOW);
-            match cfg_cmd.output() {
-                Ok(out) if out.status.success() => {
+            // 3 = SERVICE_DEMAND_START (Manual)
+            match configure_windows_service(svc, Some(3), true, false) {
+                Ok(_) => {
                     details.push(format!("Service '{}' set to Manual and stopped", svc));
-                }
-                Ok(out) => {
-                    return ActionResult {
-                        success: false,
-                        dry_run: false,
-                        message: format!(
-                            "Failed to pause service (Run as Administrator): {}",
-                            String::from_utf8_lossy(&out.stdout).trim()
-                        ),
-                        details,
-                    };
                 }
                 Err(e) => {
                     return ActionResult {
                         success: false,
                         dry_run: false,
-                        message: format!("Failed to invoke sc.exe: {}", e),
+                        message: e,
                         details,
                     };
                 }
@@ -307,17 +281,15 @@ pub fn wake_optimizer_app(app: OptimizerApp, dry_run: bool) -> ActionResult {
         }
         "service" => {
             let svc = &app.original_value;
-            let mut cfg_cmd = Command::new("sc");
-            cfg_cmd.args(["config", svc, "start=", "auto"]);
-            #[cfg(windows)]
-            cfg_cmd.creation_flags(CREATE_NO_WINDOW);
-            let _ = cfg_cmd.output();
-
-            let mut start_cmd = Command::new("sc");
-            start_cmd.args(["start", svc]);
-            #[cfg(windows)]
-            start_cmd.creation_flags(CREATE_NO_WINDOW);
-            let _ = start_cmd.output();
+            // 2 = SERVICE_AUTO_START
+            if let Err(e) = configure_windows_service(svc, Some(2), false, true) {
+                return ActionResult {
+                    success: false,
+                    dry_run: false,
+                    message: e,
+                    details: vec![],
+                };
+            }
         }
         _ => {}
     }

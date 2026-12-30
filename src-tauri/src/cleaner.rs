@@ -978,14 +978,25 @@ fn handle_special_rule(
             let logs = ["Application", "System", "Setup"];
             let mut skipped = 0u64;
             if execute && !settings.dry_run {
-                for log in logs {
-                    let mut cmd = Command::new("wevtutil");
-                    cmd.args(["cl", log]);
-                    #[cfg(windows)]
-                    cmd.creation_flags(CREATE_NO_WINDOW);
-                    if let Ok(out) = cmd.output() {
-                        if !out.status.success() {
-                            skipped += 1;
+                #[cfg(windows)]
+                {
+                    use std::ffi::OsStr;
+                    use std::os::windows::ffi::OsStrExt;
+                    use windows::core::PCWSTR;
+                    use windows::Win32::System::EventLog::{
+                        ClearEventLogW, CloseEventLog, OpenEventLogW,
+                    };
+                    for log in logs {
+                        let log_w: Vec<u16> = OsStr::new(log).encode_wide().chain(Some(0)).collect();
+                        unsafe {
+                            if let Ok(handle) = OpenEventLogW(PCWSTR::null(), PCWSTR(log_w.as_ptr())) {
+                                if ClearEventLogW(handle, PCWSTR::null()).is_err() {
+                                    skipped += 1;
+                                }
+                                let _ = CloseEventLog(handle);
+                            } else {
+                                skipped += 1;
+                            }
                         }
                     }
                 }

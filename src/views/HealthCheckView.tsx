@@ -25,6 +25,7 @@ export const HealthCheckView: React.FC<Props> = ({ settings, onNavigate, notify 
   const [fixResult, setFixResult] = useState<HealthCheckFixResult | null>(null);
   const [cleanPrivacy, setCleanPrivacy] = useState(true);
   const [cleanSpace, setCleanSpace] = useState(true);
+  const [updateApps, setUpdateApps] = useState(false);
 
   const handleScan = async () => {
     setScanning(true);
@@ -43,10 +44,12 @@ export const HealthCheckView: React.FC<Props> = ({ settings, onNavigate, notify 
   const handleFix = async () => {
     setFixing(true);
     try {
-      const res = await api.fixHealthCheck(cleanPrivacy, cleanSpace);
+      const res = await api.fixHealthCheck(cleanPrivacy, cleanSpace, updateApps);
       setFixResult(res);
       notify(
-        `${res.dryRun ? "[Dry-Run] " : ""}PC tuned! Freed ${formatBytes(res.spaceFreedBytes)}`,
+        `${res.dryRun ? "[Dry-Run] " : ""}PC tuned! Freed ${formatBytes(res.spaceFreedBytes)}${
+          res.appsUpdated > 0 ? ` • Updated ${res.appsUpdated} app(s)` : ""
+        }`,
         "success"
       );
       const refreshed = await api.scanHealthCheck();
@@ -143,7 +146,7 @@ export const HealthCheckView: React.FC<Props> = ({ settings, onNavigate, notify 
           {scan && (
             <button
               onClick={handleFix}
-              disabled={fixing || scanning || (!cleanPrivacy && !cleanSpace)}
+              disabled={fixing || scanning || (!cleanPrivacy && !cleanSpace && !updateApps)}
               className="win-btn-primary px-6 py-2.5"
             >
               <Sparkles className="h-4 w-4" />
@@ -276,16 +279,27 @@ export const HealthCheckView: React.FC<Props> = ({ settings, onNavigate, notify 
 
         {/* Security */}
         <div className="win-card p-5 flex flex-col justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-purple-500/10 text-purple-600 dark:text-purple-400">
-              <ShieldCheck className="h-5 w-5" />
+          <div className="flex items-start justify-between">
+            <div className="flex items-center gap-3">
+              <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-purple-500/10 text-purple-600 dark:text-purple-400">
+                <ShieldCheck className="h-5 w-5" />
+              </div>
+              <div>
+                <h3 className="font-semibold">Security</h3>
+                <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                  Outdated apps detected via winget
+                </p>
+              </div>
             </div>
-            <div>
-              <h3 className="font-semibold">Security</h3>
-              <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                Outdated apps detected via winget
-              </p>
-            </div>
+            <label className="flex items-center gap-2 text-xs cursor-pointer">
+              <input
+                type="checkbox"
+                checked={updateApps}
+                onChange={(e) => setUpdateApps(e.target.checked)}
+                className="h-4 w-4 accent-accent-500 rounded"
+              />
+              Update
+            </label>
           </div>
           <div className="flex items-baseline justify-between border-t border-black/5 dark:border-white/5 pt-3">
             <div>

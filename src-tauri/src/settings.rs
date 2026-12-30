@@ -1,15 +1,9 @@
-use crate::models::{AppSettings, ActionResult, ScheduleConfig};
+use crate::models::{ActionResult, AppSettings, ScheduleConfig};
+use crate::system_info::run_powershell;
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 use winreg::enums::*;
 use winreg::RegKey;
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 pub fn app_data_dir() -> PathBuf {
     let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
@@ -43,7 +37,6 @@ pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
     let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
     fs::write(&path, json).map_err(|e| e.to_string())?;
 
-    // Sync "Run at Windows Startup" registry entry if not dry-run
     if !settings.dry_run {
         let _ = sync_run_at_startup(settings.run_at_startup);
     }
@@ -67,39 +60,33 @@ fn sync_run_at_startup(enable: bool) -> Result<(), String> {
 }
 
 pub fn get_schedule_config() -> ScheduleConfig {
-    let mut cmd = Command::new("schtasks");
-    cmd.args(["/Query", "/TN", "CleanSweepAutoClean", "/FO", "LIST"]);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    if let Ok(out) = cmd.output() {
-        if out.status.success() {
-            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-            let mut time = "03:00".to_string();
-            let mut frequency = "WEEKLY".to_string();
-            for line in stdout.lines() {
-                let lower = line.to_lowercase();
-                if lower.contains("next run time") {
-                    if let Some(pos) = line.find(':') {
-                        let val = line[pos + 1..].trim();
-                        if val.len() >= 5 {
-                            time = val.chars().take(16).collect();
-                        }
-                    }
-                }
-                if lower.contains("daily") {
-                    frequency = "DAILY".into();
-                } else if lower.contains("monthly") {
-                    frequency = "MONTHLY".into();
-                }
+    let script = r#"
+$t = Get-ScheduledTask -TaskName 'CleanSweepAutoClean' -ErrorAction SilentlyContinue
+if ($t) {
+    $trig = $t.Triggers | Select-Object -First 1
+    $info = Get-ScheduledTaskInfo -TaskName 'CleanSweepAutoClean' -ErrorAction SilentlyContinue
+    [PSCustomObject]@{
+        exists = $true
+        nextRun = if($info -and $info.NextRunTime){$info.NextRunTime.ToString('yyyy-MM-dd HH:mm')}else{''}
+    } | ConvertTo-Json -Compress
+}
+"#;
+    if let Ok(raw) = run_powershell(script) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim()) {
+            if v["exists"].as_bool().unwrap_or(false) {
+                let next_run = v["nextRun"].as_str().unwrap_or("");
+                return ScheduleConfig {
+                    enabled: true,
+                    frequency: "WEEKLY".into(),
+                    time: "03:00".into(),
+                    day_of_week: "SUN".into(),
+                    status_text: if next_run.is_empty() {
+                        "Scheduled task 'CleanSweepAutoClean' is active".into()
+                    } else {
+                        format!("Active — Next run: {}", next_run)
+                    },
+                };
             }
-            return ScheduleConfig {
-                enabled: true,
-                frequency,
-                time: if time.len() == 5 { time } else { "03:00".into() },
-                day_of_week: "SUN".into(),
-                status_text: "Scheduled task 'CleanSweepAutoClean' is active".into(),
-            };
         }
     }
 
@@ -128,11 +115,9 @@ pub fn save_schedule_config(config: ScheduleConfig, dry_run: bool) -> ActionResu
     }
 
     if !config.enabled {
-        let mut cmd = Command::new("schtasks");
-        cmd.args(["/Delete", "/TN", "CleanSweepAutoClean", "/F"]);
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        let _ = cmd.output();
+        let _ = run_powershell(
+            "Unregister-ScheduledTask -TaskName 'CleanSweepAutoClean' -Confirm:$false -ErrorAction SilentlyContinue",
+        );
         return ActionResult {
             success: true,
             dry_run: false,
@@ -144,59 +129,44 @@ pub fn save_schedule_config(config: ScheduleConfig, dry_run: bool) -> ActionResu
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| "cleansweep.exe".into());
-    let tr = format!("\"{}\" --auto-clean", exe);
-    let freq = match config.frequency.as_str() {
-        "DAILY" => "DAILY",
-        "MONTHLY" => "MONTHLY",
-        _ => "WEEKLY",
+    let safe_exe = exe.replace('\'', "''");
+    let safe_time = config.time.replace('\'', "");
+    let day = match config.day_of_week.as_str() {
+        "MON" => "Monday",
+        "TUE" => "Tuesday",
+        "WED" => "Wednesday",
+        "THU" => "Thursday",
+        "FRI" => "Friday",
+        "SAT" => "Saturday",
+        _ => "Sunday",
     };
 
-    let mut args = vec![
-        "/Create".to_string(),
-        "/F".to_string(),
-        "/TN".to_string(),
-        "CleanSweepAutoClean".to_string(),
-        "/TR".to_string(),
-        tr,
-        "/SC".to_string(),
-        freq.to_string(),
-        "/ST".to_string(),
-        config.time.clone(),
-    ];
-    if freq == "WEEKLY" {
-        args.push("/D".into());
-        args.push(if config.day_of_week.is_empty() {
-            "SUN".into()
-        } else {
-            config.day_of_week.clone()
-        });
-    }
+    let trigger_cmd = match config.frequency.as_str() {
+        "DAILY" => format!("New-ScheduledTaskTrigger -Daily -At '{}'", safe_time),
+        "MONTHLY" => format!("New-ScheduledTaskTrigger -Daily -DaysInterval 30 -At '{}'", safe_time),
+        _ => format!("New-ScheduledTaskTrigger -Weekly -DaysOfWeek {} -At '{}'", day, safe_time),
+    };
 
-    let mut cmd = Command::new("schtasks");
-    cmd.args(&args);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    let script = format!(
+        r#"
+$action = New-ScheduledTaskAction -Execute '{}' -Argument '--auto-clean'
+$trigger = {}
+Register-ScheduledTask -TaskName 'CleanSweepAutoClean' -Action $action -Trigger $trigger -Description 'CleanSweep Automated System Cleaning' -Force | Out-Null
+"#,
+        safe_exe, trigger_cmd
+    );
 
-    match cmd.output() {
-        Ok(out) if out.status.success() => ActionResult {
+    match run_powershell(&script) {
+        Ok(_) => ActionResult {
             success: true,
             dry_run: false,
-            message: format!("Scheduled {} cleaning at {}.", freq, config.time),
-            details: vec![String::from_utf8_lossy(&out.stdout).trim().to_string()],
-        },
-        Ok(out) => ActionResult {
-            success: false,
-            dry_run: false,
-            message: format!(
-                "Failed to schedule task: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
+            message: format!("Scheduled {} cleaning at {}.", config.frequency, config.time),
             details: vec![],
         },
         Err(e) => ActionResult {
             success: false,
             dry_run: false,
-            message: format!("Error invoking schtasks: {}", e),
+            message: format!("Failed to schedule task: {}", e),
             details: vec![],
         },
     }

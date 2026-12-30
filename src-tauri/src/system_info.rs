@@ -44,6 +44,44 @@ pub fn is_elevated() -> bool {
 }
 
 #[cfg(windows)]
+pub fn shell_open(target: &str, params: Option<&str>) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let verb: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+    let file: Vec<u16> = OsStr::new(target).encode_wide().chain(Some(0)).collect();
+    let params_w: Option<Vec<u16>> = params.map(|p| OsStr::new(p).encode_wide().chain(Some(0)).collect());
+    let params_ptr = params_w
+        .as_ref()
+        .map(|v| PCWSTR(v.as_ptr()))
+        .unwrap_or(PCWSTR::null());
+
+    unsafe {
+        let res = ShellExecuteW(
+            HWND::default(),
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            params_ptr,
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        if (res.0 as isize) <= 32 {
+            return Err(format!("Failed to launch '{}' (code {}).", target, res.0 as isize));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn shell_open(_target: &str, _params: Option<&str>) -> Result<(), String> {
+    Err("Only supported on Windows".into())
+}
+
+#[cfg(windows)]
 pub fn restart_as_admin() -> Result<(), String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
@@ -74,6 +112,96 @@ pub fn restart_as_admin() -> Result<(), String> {
 
 #[cfg(not(windows))]
 pub fn restart_as_admin() -> Result<(), String> {
+    Err("Only supported on Windows".into())
+}
+
+#[cfg(windows)]
+pub fn configure_windows_service(
+    service_name: &str,
+    start_type: Option<u32>,
+    stop: bool,
+    start: bool,
+) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Services::{
+        ChangeServiceConfigW, CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW,
+        StartServiceW, SC_MANAGER_CONNECT, SERVICE_CHANGE_CONFIG, SERVICE_CONTROL_STOP,
+        SERVICE_ERROR, SERVICE_NO_CHANGE, SERVICE_START, SERVICE_START_TYPE, SERVICE_STATUS,
+        SERVICE_STOP,
+    };
+
+    let svc_w: Vec<u16> = OsStr::new(service_name).encode_wide().chain(Some(0)).collect();
+    let mut access = 0u32;
+    if start_type.is_some() {
+        access |= SERVICE_CHANGE_CONFIG;
+    }
+    if stop {
+        access |= SERVICE_STOP;
+    }
+    if start {
+        access |= SERVICE_START;
+    }
+
+    unsafe {
+        let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT)
+            .map_err(|e| format!("Cannot open Service Control Manager (Run as Administrator): {}", e))?;
+        let svc = OpenServiceW(scm, PCWSTR(svc_w.as_ptr()), access);
+        let svc = match svc {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = CloseServiceHandle(scm);
+                return Err(format!("Cannot open service '{}' (Run as Administrator): {}", service_name, e));
+            }
+        };
+
+        let mut err_msg: Option<String> = None;
+
+        if stop {
+            let mut status = SERVICE_STATUS::default();
+            let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut status);
+        }
+
+        if let Some(st) = start_type {
+            if let Err(e) = ChangeServiceConfigW(
+                svc,
+                windows::Win32::System::Services::ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE),
+                SERVICE_START_TYPE(st),
+                SERVICE_ERROR(SERVICE_NO_CHANGE),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                None,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                PCWSTR::null(),
+            ) {
+                err_msg = Some(format!("Failed to update service '{}' startup type: {}", service_name, e));
+            }
+        }
+
+        if start && err_msg.is_none() {
+            let _ = StartServiceW(svc, None);
+        }
+
+        let _ = CloseServiceHandle(svc);
+        let _ = CloseServiceHandle(scm);
+
+        if let Some(m) = err_msg {
+            return Err(m);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn configure_windows_service(
+    _service_name: &str,
+    _start_type: Option<u32>,
+    _stop: bool,
+    _start: bool,
+) -> Result<(), String> {
     Err("Only supported on Windows".into())
 }
 
@@ -153,8 +281,6 @@ fn read_windows_version() -> (String, String, String) {
         let ubr: u32 = key.get_value("UBR").unwrap_or(0);
         let build_num: u32 = build_str.parse().unwrap_or(0);
 
-        // Windows 11 still reports "Windows 10 ..." in ProductName registry value for compat;
-        // Build >= 22000 is Windows 11.
         let fixed_name = if build_num >= 22000 && product.contains("Windows 10") {
             product.replace("Windows 10", "Windows 11")
         } else {
@@ -191,26 +317,17 @@ fn read_gpu_name() -> String {
 
 pub fn open_in_explorer(path: &str) -> Result<(), String> {
     let p = std::path::Path::new(path);
-    let mut cmd = Command::new("explorer");
     if p.is_file() {
-        cmd.arg(format!("/select,{}", path));
+        shell_open("explorer.exe", Some(&format!("/select,\"{}\"", path)))
     } else {
-        cmd.arg(path);
+        shell_open("explorer.exe", Some(&format!("\"{}\"", path)))
     }
-    cmd.spawn().map_err(|e| e.to_string())?;
-    Ok(())
 }
 
+/// Runs standard Windows PowerShell cmdlets cleanly without bypassing execution policy.
 pub fn run_powershell(script: &str) -> Result<String, String> {
-    let mut cmd = Command::new("powershell");
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        script,
-    ]);
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -253,6 +370,7 @@ pub fn detect_running_browsers() -> Vec<String> {
     found
 }
 
+/// Closes running browsers natively via sysinfo (no external taskkill subprocess).
 pub fn close_browsers(browsers: &[String], dry_run: bool) -> Result<usize, String> {
     if dry_run {
         return Ok(0);
@@ -265,21 +383,26 @@ pub fn close_browsers(browsers: &[String], dry_run: bool) -> Result<usize, Strin
         ("Opera", "opera.exe"),
         ("Vivaldi", "vivaldi.exe"),
     ];
-    let mut closed = 0usize;
+
+    let mut target_exes = std::collections::HashSet::new();
     for b in browsers {
         for (label, exe) in map {
             if b.eq_ignore_ascii_case(label) || b.eq_ignore_ascii_case(exe) {
-                let mut cmd = Command::new("taskkill");
-                cmd.args(["/IM", exe, "/F"]);
-                #[cfg(windows)]
-                cmd.creation_flags(CREATE_NO_WINDOW);
-                if let Ok(out) = cmd.output() {
-                    if out.status.success() {
-                        closed += 1;
-                    }
-                }
+                target_exes.insert(exe);
             }
         }
     }
-    Ok(closed)
+
+    let mut sys = System::new();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    let mut closed_groups = std::collections::HashSet::new();
+    for (_pid, process) in sys.processes() {
+        let pname = process.name().to_string_lossy().to_lowercase();
+        if target_exes.contains(pname.as_str()) {
+            if process.kill() {
+                closed_groups.insert(pname);
+            }
+        }
+    }
+    Ok(closed_groups.len())
 }

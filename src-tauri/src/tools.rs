@@ -1,7 +1,7 @@
 use crate::models::{
     ActionResult, BrowserPluginItem, InstalledApp, SoftwareUpdateItem, StartupEntry,
 };
-use crate::system_info::run_powershell;
+use crate::system_info::{configure_windows_service, run_powershell, shell_open};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,6 +14,28 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+fn split_command_line(cmd_line: &str) -> (String, Option<String>) {
+    let trimmed = cmd_line.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some(end_quote) = rest.find('"') {
+            let exe = rest[..end_quote].to_string();
+            let args = rest[end_quote + 1..].trim();
+            return (
+                exe,
+                if args.is_empty() {
+                    None
+                } else {
+                    Some(args.to_string())
+                },
+            );
+        }
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let exe = parts.next().unwrap_or("").to_string();
+    let args = parts.next().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    (exe, args)
+}
 
 // ==================== UNINSTALL ====================
 
@@ -175,7 +197,8 @@ pub fn uninstall_app(app: InstalledApp, dry_run: bool) -> ActionResult {
                 details: vec![],
             };
         }
-        match Command::new("cmd").args(["/C", &cmd_str]).spawn() {
+        let (exe, args) = split_command_line(&cmd_str);
+        match shell_open(&exe, args.as_deref()) {
             Ok(_) => ActionResult {
                 success: true,
                 dry_run: false,
@@ -209,7 +232,8 @@ pub fn repair_app(app: InstalledApp, dry_run: bool) -> ActionResult {
             details: vec![],
         };
     }
-    match Command::new("cmd").args(["/C", &app.modify_path]).spawn() {
+    let (exe, args) = split_command_line(&app.modify_path);
+    match shell_open(&exe, args.as_deref()) {
         Ok(_) => ActionResult {
             success: true,
             dry_run: false,
@@ -311,80 +335,185 @@ pub fn delete_app_entry(app: InstalledApp, dry_run: bool) -> ActionResult {
 
 // ==================== SOFTWARE UPDATER (WINGET) ====================
 
+fn resolve_winget_exe() -> PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let alias = PathBuf::from(&local).join("Microsoft\\WindowsApps\\winget.exe");
+        if alias.exists() {
+            return alias;
+        }
+    }
+    // Fallback for elevated Admin contexts where AppExecutionAlias isn't on PATH
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        let winapps = PathBuf::from(pf).join("WindowsApps");
+        if let Ok(entries) = fs::read_dir(winapps) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with("Microsoft.DesktopAppInstaller_") && name.contains("_x64__") {
+                    let candidate = e.path().join("winget.exe");
+                    if candidate.exists() {
+                        return candidate;
+                    }
+                }
+            }
+        }
+    }
+    PathBuf::from("winget.exe")
+}
+
+fn clean_winget_line(raw: &str) -> String {
+    // Take final carriage-return segment so spinner frames (\r - \r \ \r |) are discarded
+    let after_cr = raw.rsplit('\r').next().unwrap_or(raw);
+    // Strip ANSI escape sequences if any
+    let mut out = String::with_capacity(after_cr.len());
+    let mut chars = after_cr.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                while let Some(&nc) = chars.peek() {
+                    chars.next();
+                    if nc.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn char_index_of(haystack: &str, needle: &str) -> Option<usize> {
+    haystack
+        .find(needle)
+        .map(|byte_idx| haystack[..byte_idx].chars().count())
+}
+
+fn clean_winget_log(stdout: &str, stderr: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    for raw in stdout.lines().chain(stderr.lines()) {
+        let cleaned = clean_winget_line(raw).trim().to_string();
+        if cleaned.is_empty() {
+            continue;
+        }
+        // Skip pure progress bar / spinner noise lines
+        if cleaned.chars().all(|c| {
+            matches!(
+                c,
+                '-' | '\\' | '|' | '/' | ' ' | '█' | '▒' | '▓' | '░' | '─' | '■'
+            )
+        }) {
+            continue;
+        }
+        if cleaned.contains("MB /") && cleaned.contains('%') {
+            continue;
+        }
+        lines.push(cleaned);
+    }
+    lines
+}
+
 pub fn list_software_updates() -> Result<Vec<SoftwareUpdateItem>, String> {
-    let mut cmd = Command::new("winget");
+    let winget = resolve_winget_exe();
+    let mut cmd = Command::new(&winget);
     cmd.args([
         "upgrade",
         "--accept-source-agreements",
         "--disable-interactivity",
+        "--include-unknown",
     ]);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let out = cmd.output().map_err(|e| format!("winget not available: {}", e))?;
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Windows Package Manager (winget) not available: {}", e))?;
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let lines: Vec<String> = stdout.lines().map(clean_winget_line).collect();
 
     let mut items = Vec::new();
-    let lines: Vec<&str> = stdout.lines().collect();
-    let sep_idx = lines.iter().position(|l| l.starts_with("---"));
-    let Some(idx) = sep_idx else {
-        return Ok(items);
-    };
+    let mut seen_ids = std::collections::HashSet::new();
 
-    // Parse column boundaries from header line right above "---"
-    if idx == 0 {
-        return Ok(items);
-    }
-    let header = lines[idx - 1];
-    let id_col = header.find("Id").unwrap_or(30);
-    let ver_col = header.find("Version").unwrap_or(55);
-    let avail_col = header.find("Available").unwrap_or(72);
-    let src_col = header.find("Source").unwrap_or(90);
+    // Parse ALL tables in winget output (main upgrades table AND explicit-targeting table)
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed.len() >= 10 && trimmed.chars().all(|c| c == '-') && i > 0 {
+            let header = &lines[i - 1];
+            if let (Some(id_col), Some(ver_col), Some(avail_col)) = (
+                char_index_of(header, "Id"),
+                char_index_of(header, "Version"),
+                char_index_of(header, "Available"),
+            ) {
+                let src_col = char_index_of(header, "Source");
+                i += 1;
+                while i < lines.len() {
+                    let row = &lines[i];
+                    let rt = row.trim();
+                    if rt.is_empty()
+                        || rt.contains("upgrades available")
+                        || rt.contains("upgrade available")
+                        || rt.starts_with("The following packages")
+                        || rt.starts_with("No installed package")
+                        || rt.starts_with("No applicable upgrade")
+                    {
+                        break;
+                    }
+                    let chars: Vec<char> = row.chars().collect();
+                    if chars.len() < id_col + 2 {
+                        i += 1;
+                        continue;
+                    }
+                    let slice = |start: usize, end: usize| -> String {
+                        let s = start.min(chars.len());
+                        let e = end.min(chars.len());
+                        chars[s..e].iter().collect::<String>().trim().to_string()
+                    };
 
-    for line in &lines[idx + 1..] {
-        let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.contains("upgrades available")
-            || trimmed.starts_with("The following packages")
-            || trimmed.starts_with("No installed package")
-        {
-            break;
+                    let name = slice(0, id_col);
+                    let id = slice(id_col, ver_col);
+                    let installed = slice(ver_col, avail_col);
+                    let (available, source) = if let Some(sc) = src_col {
+                        (
+                            slice(avail_col, sc),
+                            if sc < chars.len() {
+                                slice(sc, chars.len())
+                            } else {
+                                "winget".into()
+                            },
+                        )
+                    } else {
+                        (slice(avail_col, chars.len()), "winget".into())
+                    };
+
+                    // Strip trailing truncation ellipsis if present in name only; never accept truncated IDs
+                    if !id.is_empty()
+                        && !available.is_empty()
+                        && !name.is_empty()
+                        && !id.contains(' ')
+                        && seen_ids.insert(id.to_lowercase())
+                    {
+                        items.push(SoftwareUpdateItem {
+                            name,
+                            id,
+                            installed_version: installed,
+                            available_version: available,
+                            source: if source.is_empty() { "winget".into() } else { source },
+                        });
+                    }
+                    i += 1;
+                }
+                continue;
+            }
         }
-        let chars: Vec<char> = line.chars().collect();
-        if chars.len() < id_col + 2 {
-            continue;
-        }
-        let slice = |start: usize, end: usize| -> String {
-            let s = start.min(chars.len());
-            let e = end.min(chars.len());
-            chars[s..e].iter().collect::<String>().trim().to_string()
-        };
-
-        let name = slice(0, id_col);
-        let id = slice(id_col, ver_col);
-        let installed = slice(ver_col, avail_col);
-        let available = slice(avail_col, src_col);
-        let source = if src_col < chars.len() {
-            slice(src_col, chars.len())
-        } else {
-            "winget".into()
-        };
-
-        if !id.is_empty() && !available.is_empty() && !name.is_empty() {
-            items.push(SoftwareUpdateItem {
-                name,
-                id,
-                installed_version: installed,
-                available_version: available,
-                source,
-            });
-        }
+        i += 1;
     }
 
     Ok(items)
 }
 
-pub fn update_software_package(package_id: &str, dry_run: bool) -> ActionResult {
+pub fn update_software_package(package_id: &str, silent: bool, dry_run: bool) -> ActionResult {
     if dry_run {
         return ActionResult {
             success: true,
@@ -394,51 +523,95 @@ pub fn update_software_package(package_id: &str, dry_run: bool) -> ActionResult 
         };
     }
 
-    let mut cmd = Command::new("winget");
-    let args = if package_id == "--all" {
+    let winget = resolve_winget_exe();
+    let mut cmd = Command::new(&winget);
+    let mut args: Vec<String> = if package_id == "--all" {
         vec![
-            "upgrade",
-            "--all",
-            "--silent",
-            "--accept-package-agreements",
-            "--accept-source-agreements",
+            "upgrade".into(),
+            "--all".into(),
+            "--include-unknown".into(),
+            "--accept-package-agreements".into(),
+            "--accept-source-agreements".into(),
         ]
     } else {
         vec![
-            "upgrade",
-            "--id",
-            package_id,
-            "--exact",
-            "--silent",
-            "--accept-package-agreements",
-            "--accept-source-agreements",
+            "upgrade".into(),
+            "--id".into(),
+            package_id.into(),
+            "--exact".into(),
+            "--include-unknown".into(),
+            "--accept-package-agreements".into(),
+            "--accept-source-agreements".into(),
         ]
     };
+
+    if silent {
+        args.push("--silent".into());
+        args.push("--disable-interactivity".into());
+    } else {
+        args.push("--interactive".into());
+    }
+
     cmd.args(&args);
     #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    if silent {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
 
     match cmd.output() {
-        Ok(out) if out.status.success() => ActionResult {
-            success: true,
-            dry_run: false,
-            message: format!("Successfully updated {}.", package_id),
-            details: vec![String::from_utf8_lossy(&out.stdout).trim().to_string()],
-        },
-        Ok(out) => ActionResult {
-            success: false,
-            dry_run: false,
-            message: format!(
-                "winget returned status {}: {}",
-                out.status,
-                String::from_utf8_lossy(&out.stdout).lines().last().unwrap_or("")
-            ),
-            details: vec![],
-        },
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+            let log = clean_winget_log(&stdout, &stderr);
+            let code = out.status.code().unwrap_or(-1);
+            let joined_lower = log.join(" ").to_lowercase();
+
+            // 0 = OK, 3010 / -1978334967 (0x8A150109) = Installed, restart required
+            if out.status.success() || code == 3010 || code == -1978334967 {
+                let reboot_note = if code == 3010 || code == -1978334967 {
+                    " (restart required to finish)"
+                } else {
+                    ""
+                };
+                return ActionResult {
+                    success: true,
+                    dry_run: false,
+                    message: format!("Updated '{}' successfully{}.", package_id, reboot_note),
+                    details: log,
+                };
+            }
+
+            // Decode common winget HRESULT exit codes into clear human messages
+            let reason = match code {
+                -1978335189 => "No applicable update found (already up to date or managed separately).".into(),
+                -1978335146 => "Administrator privileges required — click 'Run as Admin' in the top bar and retry.".into(),
+                -1978335166 | -1978335164 => "Application is currently running — close it first and retry.".into(),
+                -1978335215 => "No matching silent installer — uncheck 'Silent Install' and retry interactively.".into(),
+                -1978335212 => "Package ID not found in winget source.".into(),
+                _ => {
+                    if joined_lower.contains("administrator") || joined_lower.contains("elevation") {
+                        "Administrator privileges required — click 'Run as Admin' in the top bar.".into()
+                    } else if joined_lower.contains("running") || joined_lower.contains("in use") {
+                        "Application is currently open — close it and retry.".into()
+                    } else if let Some(last) = log.last() {
+                        format!("Update failed (code 0x{:X}): {}", code as u32, last)
+                    } else {
+                        format!("winget exited with code 0x{:X}", code as u32)
+                    }
+                }
+            };
+
+            ActionResult {
+                success: false,
+                dry_run: false,
+                message: format!("{}: {}", package_id, reason),
+                details: log,
+            }
+        }
         Err(e) => ActionResult {
             success: false,
             dry_run: false,
-            message: format!("Failed to run winget: {}", e),
+            message: format!("Failed to launch winget: {}", e),
             details: vec![],
         },
     }
@@ -721,13 +894,15 @@ pub fn toggle_startup_entry(entry: StartupEntry, enable: bool, dry_run: bool) ->
             }
         }
         "scheduled_tasks" => {
-            let flag = if enable { "/ENABLE" } else { "/DISABLE" };
-            let mut cmd = Command::new("schtasks");
-            cmd.args(["/Change", "/TN", &entry.raw_identifier, flag]);
-            #[cfg(windows)]
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            match cmd.output() {
-                Ok(o) if o.status.success() => ActionResult {
+            let verb = if enable { "Enable-ScheduledTask" } else { "Disable-ScheduledTask" };
+            let safe_name = entry.program.replace('\'', "''");
+            let safe_path = entry.location.replace('\'', "''");
+            let script = format!(
+                "{} -TaskName '{}' -TaskPath '{}' | Out-Null",
+                verb, safe_name, safe_path
+            );
+            match run_powershell(&script) {
+                Ok(_) => ActionResult {
                     success: true,
                     dry_run: false,
                     message: format!(
@@ -737,19 +912,10 @@ pub fn toggle_startup_entry(entry: StartupEntry, enable: bool, dry_run: bool) ->
                     ),
                     details: vec![],
                 },
-                Ok(o) => ActionResult {
-                    success: false,
-                    dry_run: false,
-                    message: format!(
-                        "Failed (Run as Administrator): {}",
-                        String::from_utf8_lossy(&o.stderr).trim()
-                    ),
-                    details: vec![],
-                },
                 Err(e) => ActionResult {
                     success: false,
                     dry_run: false,
-                    message: e.to_string(),
+                    message: format!("Failed (Run as Administrator): {}", e),
                     details: vec![],
                 },
             }
@@ -787,34 +953,20 @@ pub fn toggle_startup_entry(entry: StartupEntry, enable: bool, dry_run: bool) ->
             }
         }
         "services" => {
-            let mode = if enable { "demand" } else { "disabled" };
-            let mut cmd = Command::new("sc");
-            cmd.args(["config", &entry.raw_identifier, "start=", mode]);
-            #[cfg(windows)]
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            match cmd.output() {
-                Ok(o) if o.status.success() => ActionResult {
+            // 3 = SERVICE_DEMAND_START (Manual), 4 = SERVICE_DISABLED
+            let start_type = if enable { 3 } else { 4 };
+            let mode = if enable { "Manual" } else { "Disabled" };
+            match configure_windows_service(&entry.raw_identifier, Some(start_type), false, false) {
+                Ok(_) => ActionResult {
                     success: true,
                     dry_run: false,
-                    message: format!(
-                        "Set service '{}' startup to {}.",
-                        entry.program, mode
-                    ),
-                    details: vec![],
-                },
-                Ok(o) => ActionResult {
-                    success: false,
-                    dry_run: false,
-                    message: format!(
-                        "Requires Administrator privileges: {}",
-                        String::from_utf8_lossy(&o.stdout).trim()
-                    ),
+                    message: format!("Set service '{}' startup to {}.", entry.program, mode),
                     details: vec![],
                 },
                 Err(e) => ActionResult {
                     success: false,
                     dry_run: false,
-                    message: e.to_string(),
+                    message: e,
                     details: vec![],
                 },
             }
@@ -883,27 +1035,23 @@ pub fn delete_startup_entry(entry: StartupEntry, dry_run: bool) -> ActionResult 
             }
         }
         "scheduled_tasks" => {
-            let mut cmd = Command::new("schtasks");
-            cmd.args(["/Delete", "/TN", &entry.raw_identifier, "/F"]);
-            #[cfg(windows)]
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            match cmd.output() {
-                Ok(o) if o.status.success() => ActionResult {
+            let safe_name = entry.program.replace('\'', "''");
+            let safe_path = entry.location.replace('\'', "''");
+            let script = format!(
+                "Unregister-ScheduledTask -TaskName '{}' -TaskPath '{}' -Confirm:$false",
+                safe_name, safe_path
+            );
+            match run_powershell(&script) {
+                Ok(_) => ActionResult {
                     success: true,
                     dry_run: false,
                     message: format!("Deleted scheduled task '{}'.", entry.program),
                     details: vec![],
                 },
-                Ok(o) => ActionResult {
-                    success: false,
-                    dry_run: false,
-                    message: String::from_utf8_lossy(&o.stderr).trim().to_string(),
-                    details: vec![],
-                },
                 Err(e) => ActionResult {
                     success: false,
                     dry_run: false,
-                    message: e.to_string(),
+                    message: e,
                     details: vec![],
                 },
             }
@@ -1081,4 +1229,20 @@ pub fn export_text_report(filename: &str, content: &str) -> Result<String, Strin
     let path = dir.join(filename);
     fs::write(&path, content).map_err(|e| e.to_string())?;
     Ok(path.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_winget_list_updates_parses_cleanly() {
+        let items = list_software_updates().expect("winget should run");
+        for item in &items {
+            assert!(!item.id.is_empty(), "ID must not be empty");
+            assert!(!item.id.contains(' '), "ID '{}' must not contain spaces", item.id);
+            assert!(!item.available_version.is_empty(), "Available version must not be empty");
+        }
+        println!("Parsed {} winget updates cleanly (sample: {:?})", items.len(), items.first());
+    }
 }

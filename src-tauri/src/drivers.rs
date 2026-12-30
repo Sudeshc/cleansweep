@@ -1,6 +1,6 @@
 use crate::models::{ActionResult, DriverItem};
 use crate::settings::backups_dir;
-use crate::system_info::run_powershell;
+use crate::system_info::{run_powershell, shell_open};
 use chrono::{NaiveDate, Utc};
 use serde_json::Value;
 use std::fs;
@@ -182,10 +182,5 @@ pub fn backup_driver(inf_name: &str, dry_run: bool) -> ActionResult {
 }
 
 pub fn open_windows_update_drivers() -> Result<(), String> {
-    let mut cmd = Command::new("cmd");
-    cmd.args(["/C", "start", "ms-settings:windowsupdate-optionalupdates"]);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.spawn().map_err(|e| e.to_string())?;
-    Ok(())
+    shell_open("ms-settings:windowsupdate-optionalupdates", None)
 }

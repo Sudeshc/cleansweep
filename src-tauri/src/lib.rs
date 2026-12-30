@@ -81,10 +81,11 @@ async fn cmd_scan_health_check() -> Result<HealthCheckScan, String> {
 async fn cmd_fix_health_check(
     clean_privacy: bool,
     clean_space: bool,
+    update_apps: Option<bool>,
 ) -> Result<HealthCheckFixResult, String> {
     let s = settings::load_settings();
     tokio::task::spawn_blocking(move || {
-        health_check::fix_health_check(clean_privacy, clean_space, &s)
+        health_check::fix_health_check(clean_privacy, clean_space, update_apps.unwrap_or(false), &s)
     })
     .await
     .map_err(|e| e.to_string())
@@ -264,11 +265,16 @@ async fn cmd_list_software_updates() -> Result<Vec<SoftwareUpdateItem>, String> 
 }
 
 #[tauri::command]
-async fn cmd_update_software(package_id: String) -> Result<ActionResult, String> {
+async fn cmd_update_software(
+    package_id: String,
+    silent: Option<bool>,
+) -> Result<ActionResult, String> {
     let s = settings::load_settings();
-    tokio::task::spawn_blocking(move || tools::update_software_package(&package_id, s.dry_run))
-        .await
-        .map_err(|e| e.to_string())
+    tokio::task::spawn_blocking(move || {
+        tools::update_software_package(&package_id, silent.unwrap_or(true), s.dry_run)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

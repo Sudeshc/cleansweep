@@ -486,29 +486,67 @@ pub fn remove_restore_point(sequence_number: u32, dry_run: bool) -> ActionResult
             details: vec![],
         };
     }
-    // Use Windows srclient.dll SRRemoveRestorePoint via PowerShell P/Invoke (same Win32 API CCleaner uses!)
-    let script = format!(
-        r#"
-$sig = '[DllImport("srclient.dll")] public static extern int SRRemoveRestorePoint(int dwRPNum);'
-$type = Add-Type -MemberDefinition $sig -Name 'SRHelper' -Namespace 'CleanSweep' -PassThru
-$rc = $type::SRRemoveRestorePoint({})
-if ($rc -ne 0) {{ throw "SRRemoveRestorePoint failed with error code $rc (Run as Administrator)" }}
-"#,
-        sequence_number
-    );
-    match run_powershell(&script) {
-        Ok(_) => ActionResult {
-            success: true,
-            dry_run: false,
-            message: format!("Removed System Restore point #{}.", sequence_number),
-            details: vec![],
-        },
-        Err(e) => ActionResult {
+
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::{PCSTR, PCWSTR};
+        use windows::Win32::Foundation::FreeLibrary;
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+        let dll_w: Vec<u16> = OsStr::new("srclient.dll")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        unsafe {
+            match LoadLibraryW(PCWSTR(dll_w.as_ptr())) {
+                Ok(hmod) => {
+                    let proc = GetProcAddress(hmod, PCSTR(b"SRRemoveRestorePoint\0".as_ptr()));
+                    let rc = if let Some(func) = proc {
+                        let f: unsafe extern "system" fn(u32) -> u32 = std::mem::transmute(func);
+                        f(sequence_number)
+                    } else {
+                        u32::MAX
+                    };
+                    let _ = FreeLibrary(hmod);
+                    if rc == 0 {
+                        ActionResult {
+                            success: true,
+                            dry_run: false,
+                            message: format!("Removed System Restore point #{}.", sequence_number),
+                            details: vec![],
+                        }
+                    } else {
+                        ActionResult {
+                            success: false,
+                            dry_run: false,
+                            message: format!(
+                                "SRRemoveRestorePoint failed with Windows error code {} (Run as Administrator).",
+                                rc
+                            ),
+                            details: vec![],
+                        }
+                    }
+                }
+                Err(e) => ActionResult {
+                    success: false,
+                    dry_run: false,
+                    message: format!("Unable to load srclient.dll: {}", e),
+                    details: vec![],
+                },
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        ActionResult {
             success: false,
             dry_run: false,
-            message: e,
+            message: "System Restore is only supported on Windows.".into(),
             details: vec![],
-        },
+        }
     }
 }
 

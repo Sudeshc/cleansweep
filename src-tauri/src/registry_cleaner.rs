@@ -1,18 +1,12 @@
 use crate::models::{AppSettings, RegistryBackupInfo, RegistryFixResult, RegistryIssue};
 use crate::settings::backups_dir;
+use crate::system_info::shell_open;
 use chrono::Local;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 use uuid::Uuid;
 use winreg::enums::*;
-use winreg::RegKey;
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
+use winreg::{RegKey, RegValue};
 
 fn expand_env_vars(input: &str) -> String {
     let mut s = input.to_string();
@@ -587,50 +581,90 @@ fn reg_hive_full(short: &str) -> &'static str {
     }
 }
 
+fn escape_reg_str(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn format_reg_value(name: &str, val: &RegValue) -> String {
+    let lhs = if name.is_empty() {
+        "@".to_string()
+    } else {
+        format!("\"{}\"", escape_reg_str(name))
+    };
+
+    match val.vtype {
+        RegType::REG_SZ => {
+            let s = val.to_string();
+            format!("{}=\"{}\"", lhs, escape_reg_str(&s))
+        }
+        RegType::REG_DWORD => {
+            let n = if val.bytes.len() >= 4 {
+                u32::from_le_bytes([val.bytes[0], val.bytes[1], val.bytes[2], val.bytes[3]])
+            } else {
+                0
+            };
+            format!("{}=dword:{:08x}", lhs, n)
+        }
+        RegType::REG_EXPAND_SZ => {
+            let hex: Vec<String> = val.bytes.iter().map(|b| format!("{:02x}", b)).collect();
+            format!("{}=hex(2):{}", lhs, hex.join(","))
+        }
+        RegType::REG_MULTI_SZ => {
+            let hex: Vec<String> = val.bytes.iter().map(|b| format!("{:02x}", b)).collect();
+            format!("{}=hex(7):{}", lhs, hex.join(","))
+        }
+        RegType::REG_QWORD => {
+            let hex: Vec<String> = val.bytes.iter().map(|b| format!("{:02x}", b)).collect();
+            format!("{}=hex(b):{}", lhs, hex.join(","))
+        }
+        _ => {
+            let hex: Vec<String> = val.bytes.iter().map(|b| format!("{:02x}", b)).collect();
+            format!("{}=hex:{}", lhs, hex.join(","))
+        }
+    }
+}
+
+fn export_reg_key_recursive(hive: &RegKey, hive_full: &str, subkey: &str, depth: usize, out: &mut String) {
+    if depth > 6 {
+        return;
+    }
+    let Ok(k) = hive.open_subkey(subkey) else {
+        return;
+    };
+    out.push_str(&format!("[{}\\{}]\r\n", hive_full, subkey));
+    for (name, val) in k.enum_values().flatten() {
+        out.push_str(&format_reg_value(&name, &val));
+        out.push_str("\r\n");
+    }
+    out.push_str("\r\n");
+    for child in k.enum_keys().flatten() {
+        let child_sub = format!("{}\\{}", subkey, child);
+        export_reg_key_recursive(hive, hive_full, &child_sub, depth + 1, out);
+    }
+}
+
 fn create_reg_backup(issues: &[RegistryIssue]) -> Result<String, String> {
     let ts = Local::now().format("%Y%m%d-%H%M%S").to_string();
     let backup_path = backups_dir().join(format!("registry-backup-{}.reg", ts));
-    let mut content = String::from("Windows Registry Editor Version 5.00\r\n; CleanSweep Automatic Registry Backup\r\n\r\n");
+    let mut content = String::from(
+        "Windows Registry Editor Version 5.00\r\n; CleanSweep Automatic Registry Backup\r\n\r\n",
+    );
 
     let mut exported_keys = std::collections::HashSet::new();
     for issue in issues {
-        let full_key = format!("{}\\{}", reg_hive_full(&issue.hive), issue.subkey);
+        let hive_full = reg_hive_full(&issue.hive);
+        let full_key = format!("{}\\{}", hive_full, issue.subkey);
         if exported_keys.contains(&full_key) {
             continue;
         }
-        exported_keys.insert(full_key.clone());
+        exported_keys.insert(full_key);
 
-        // Export exact key via reg.exe to a temp file and append
-        let tmp = std::env::temp_dir().join(format!("cs_reg_{}.reg", Uuid::new_v4()));
-        let mut cmd = Command::new("reg");
-        cmd.args(["export", &full_key, &tmp.to_string_lossy(), "/y"]);
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-
-        if let Ok(out) = cmd.output() {
-            if out.status.success() {
-                if let Ok(bytes) = fs::read(&tmp) {
-                    // reg export writes UTF-16LE with BOM
-                    let text = if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
-                        let u16s: Vec<u16> = bytes[2..]
-                            .chunks_exact(2)
-                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                            .collect();
-                        String::from_utf16_lossy(&u16s)
-                    } else {
-                        String::from_utf8_lossy(&bytes).to_string()
-                    };
-                    for line in text.lines() {
-                        if !line.starts_with("Windows Registry Editor") {
-                            content.push_str(line);
-                            content.push_str("\r\n");
-                        }
-                    }
-                    content.push_str("\r\n");
-                }
-            }
-        }
-        let _ = fs::remove_file(&tmp);
+        let hive = match issue.hive.as_str() {
+            "HKCU" => RegKey::predef(HKEY_CURRENT_USER),
+            "HKCR" => RegKey::predef(HKEY_CLASSES_ROOT),
+            _ => RegKey::predef(HKEY_LOCAL_MACHINE),
+        };
+        export_reg_key_recursive(&hive, hive_full, &issue.subkey, 0, &mut content);
     }
 
     fs::write(&backup_path, content).map_err(|e| e.to_string())?;
@@ -738,19 +772,8 @@ pub fn list_registry_backups() -> Vec<RegistryBackupInfo> {
 
 pub fn restore_registry_backup(path: &str, dry_run: bool) -> Result<String, String> {
     if dry_run {
-        return Ok(format!("[Dry-Run] Would import registry backup {}", path));
+        return Ok(format!("[Dry-Run] Would open registry backup {}", path));
     }
-    let mut cmd = Command::new("reg");
-    cmd.args(["import", path]);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    let out = cmd.output().map_err(|e| e.to_string())?;
-    if out.status.success() {
-        Ok(format!("Successfully restored registry backup: {}", path))
-    } else {
-        Err(format!(
-            "Restore failed (may require Administrator): {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
-    }
+    shell_open(path, None)?;
+    Ok(format!("Opened Registry Editor to restore backup: {}", path))
 }

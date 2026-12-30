@@ -1,8 +1,8 @@
 [package]
 name = "cleansweep"
-version = "1.0.0"
-description = "Windows 11 System Cleaner & Optimizer — Full CCleaner Clone"
-authors = ["CleanSweep"]
+version = "1.1.0"
+description = "CleanSweep — Windows 11 System Cleaner & Optimizer"
+authors = ["Sudeshc"]
 edition = "2021"
 
 [lib]
@@ -39,6 +39,9 @@ windows = { version = "0.58", features = [
     "Win32_Security",
     "Win32_System_Threading",
     "Win32_System_DataExchange",
+    "Win32_System_EventLog",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Services",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Storage_FileSystem",
@@ -47,8 +50,7 @@ windows = { version = "0.58", features = [
 ] }
 
 [profile.release]
-panic = "abort"
-codegen-units = 1
-lto = true
-opt-level = "s"
-strip = true
+opt-level = 3
+lto = false
+strip = false
+panic = "unwind"
